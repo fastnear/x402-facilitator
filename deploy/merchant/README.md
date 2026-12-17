@@ -17,9 +17,14 @@ creates keys or broadcasts transactions.
 Credential source files are root-owned, mode 0600 regular files. systemd
 delivers each one through `LoadCredential`; on systemd v255 its named-user ACL
 can appear as root-owned mode 0440 to `stat(2)`. The application recognizes
-only the exact `CREDENTIALS_DIRECTORY/facilitator-api-key` path with that
-metadata as systemd's ACL mask. Every other credential path remains strictly
-owner-only.
+only the exact `CREDENTIALS_DIRECTORY/facilitator-api-key` and
+`CREDENTIALS_DIRECTORY/rpc-url` paths with that metadata as systemd's ACL mask.
+Every other credential path remains strictly owner-only.
+
+An RPC URL that embeds a provider access key is a credential too. Deliver it
+with the optional `rpc-credential.conf.example` drop-in as `RPC_URL_FILE` and
+remove `RPC_URL` from the configuration file; the merchant refuses to start
+with both. Keyless public endpoints can stay in `RPC_URL`.
 
 The public API serves `/openapi.json`, `/llms.txt`, `/.well-known/x402`,
 `/pricing`, `/terms`, `/robots.txt`, the paid evidence/activity routes, and the quote-only
@@ -151,7 +156,8 @@ unit after its pointer is selected, then run the same post-promotion checks.
 5. Copy `near.conf.example` and `base.conf.example` to root-owned, mode-0640
    `/etc/x402-merchant/near.conf` and `/etc/x402-merchant/base.conf`. Review
    every public setting against the intended deployment. Keep all keys out of
-   these files and deliver them only through `LoadCredential`.
+   these files and deliver them only through `LoadCredential`, including a
+   keyed RPC URL (`rpc-credential.conf.example`).
 6. For a later tagged rollout, install a previously verified facilitator
    release's merchant application:
 

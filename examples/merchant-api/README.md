@@ -64,15 +64,19 @@ All remote endpoints must use HTTPS. `RESOURCE_ORIGIN`,
 `FACILITATOR_URL`, and `ONE_CLICK_PROVIDER_ORIGIN` must be origins without a
 path. RPC URLs may include paths and query strings; explorer base URLs may
 include paths but not queries. Neither may contain credentials or fragments.
+When the RPC provider embeds an access key in its URL, pass the URL in a
+credential file as `RPC_URL_FILE` instead of `RPC_URL`; exactly one of the two
+must be set, and validation errors never echo either value.
 Payees, ports, and amounts are validated before any listener starts.
 
 Credential paths must resolve directly to owner-only regular files of at most
 4 KiB containing exactly one nonempty line. Symbolic links and
 group/world-readable files are rejected. The sole deployment exception is
 systemd v255's `LoadCredential` ACL representation: the exact
-`CREDENTIALS_DIRECTORY/facilitator-api-key` path may appear root-owned mode
-0440 because its group bit is the named-service-user ACL mask, not group
-access. No other mode-0440 credential is accepted. Give each resource-server
+`CREDENTIALS_DIRECTORY/facilitator-api-key` and `CREDENTIALS_DIRECTORY/rpc-url`
+paths may appear root-owned mode 0440 because the group bit is the
+named-service-user ACL mask, not group access. No other mode-0440 credential
+is accepted. Give each resource-server
 instance a separate facilitator API key restricted to its exact network,
 asset, and payee.
 
