@@ -6,10 +6,6 @@ on:
     branches:
       - main
   workflow_dispatch:
-  # Re-run the full gate weekly so advisory and registry drift on an idle main
-  # surfaces here instead of only on the next unrelated pull request.
-  schedule:
-    - cron: "23 8 * * 1"
 
 permissions:
   contents: read
