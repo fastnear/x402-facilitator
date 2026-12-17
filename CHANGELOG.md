@@ -13,6 +13,8 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
 ### Added
 
 - The merchant API accepts `RPC_URL_FILE`, so an RPC URL that embeds a
@@ -50,6 +52,16 @@ Patch releases remain backward compatible within the current minor line.
   legacy-v1 matcher contract test passes, and all three demo configurations
   produce unpaid 402 challenges (v2 header and body, including Base's legacy
   v1 challenge) identical to the deployed 2.30 demos.
+
+- Updated both Cargo lockfiles to `tokio` 1.54.2 and `uuid` 1.29.2, and the
+  pinned GitHub Actions (`setup-node` 7.2.0, `dependency-review-action` 5.0.1,
+  `sbom-action` 0.24.4).
+- Pull-request CI skips work a change cannot affect. Markdown-only changes run
+  only the documentation gate, the container builds only when an image input
+  changes, and fuzzing runs only when a Rust input changes. A failed
+  classification runs everything. The container builds alongside the gate,
+  and Dependabot runs monthly with grouped updates. The release workflow is
+  unchanged.
 
 ### Removed
 
@@ -545,7 +557,8 @@ store, leadership, HTTP) at every step.
 Initial hardened NEAR-only release lineage (durable journal, dual-RPC
 reconciliation, leadership failover, sponsorship budgets). See git history.
 
-[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/fastnear/x402-facilitator/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/fastnear/x402-facilitator/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/fastnear/x402-facilitator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/fastnear/x402-facilitator/compare/v0.5.6...v0.6.0
