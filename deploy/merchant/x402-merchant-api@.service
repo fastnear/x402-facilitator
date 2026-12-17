@@ -3,8 +3,12 @@ Description=x402 agent merchant API (%i)
 Documentation=https://github.com/fastnear/x402-facilitator
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# The merchant deliberately exits at startup until its chain RPC and
+# facilitator report ready. A start limit turned a dependency outage into a
+# permanent stop: on 2026-12-13 five quick exits left the NEAR merchant dead
+# for four days after its dependencies recovered. Retry indefinitely instead,
+# backing off from 5 s to 5 min so a long outage stays quiet.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -20,6 +24,8 @@ Environment=NODE_ENV=production
 
 Restart=on-failure
 RestartSec=5
+RestartSteps=10
+RestartMaxDelaySec=300
 TimeoutStartSec=45
 TimeoutStopSec=15
 KillSignal=SIGTERM
