@@ -9,11 +9,11 @@
     "start": "node server.mjs"
   },
   "dependencies": {
-    "@x402/core": "2.30.0",
-    "@x402/evm": "2.30.0",
-    "@x402/express": "2.30.0",
-    "@x402/extensions": "2.30.0",
-    "@x402/near": "2.30.0",
+    "@x402/core": "2.34.0",
+    "@x402/evm": "2.34.0",
+    "@x402/express": "2.34.0",
+    "@x402/extensions": "2.34.0",
+    "@x402/near": "2.34.0",
     "express": "5.3.0",
     "viem": "2.58.14"
   }

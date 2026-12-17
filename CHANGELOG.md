@@ -32,6 +32,15 @@ Patch releases remain backward compatible within the current minor line.
   to 5 minutes, instead of stopping after five quick exits. The merchant
   deliberately exits while its RPC or facilitator is not ready, and the start
   limit had left it stopped for four days after its dependencies recovered.
+- Updated every pinned `@x402/*` package together from 2.30.0 to 2.34.0 in
+  both example applications, the HTTP conformance client, and the NEAR
+  fixture generator. Upstream 2.33–2.34 stop `@x402/express` from settling
+  after a handler writes an error status, drop handler headers from a failed
+  settlement's response, and strip an internal settlement header from error
+  responses. The regenerated NEAR oracle fixtures are byte-identical, the
+  legacy-v1 matcher contract test passes, and all three demo configurations
+  produce unpaid 402 challenges (v2 header and body, including Base's legacy
+  v1 challenge) identical to the deployed 2.30 demos.
 
 ## [0.7.1] - 2026-12-17
 
