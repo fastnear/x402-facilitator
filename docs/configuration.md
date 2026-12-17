@@ -45,6 +45,16 @@ systemd drop-in based on
 URLs to checked-in JSON, an `Environment=` value, or a command line. The two
 effective endpoints must still use HTTPS and different hosts.
 
+Production instances should authenticate the backup as well as the primary.
+Readiness requires both readers, and keyless public endpoints may rate-limit
+by source address: on 2026-12-11 the keyless FastNEAR archival backup began
+returning HTTP 429 to the reference host's IPv6 egress while IPv4 still
+succeeded, which held both NEAR instances unready until an authenticated
+`BACKUP_RPC_URL_FILE` was installed
+(`docs/evidence/2026-12-17-near-backup-rpc-rate-limit-incident.md`). The
+keyless hosts in the examples below remain valid fallbacks for local and
+low-volume use.
+
 The checked-in examples disable telemetry export. If an OTLP backend is
 adopted, set its HTTPS endpoint, resource attributes
 for `service.name=x402-near-facilitator`, `deployment.environment.name`, and
