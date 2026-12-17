@@ -160,6 +160,8 @@ impl MockRpc {
             storage_paid_at: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: near_primitives::account::AccountState::Initialized,
+            bootstrap_nonce: None,
         }
     }
 
@@ -179,7 +181,7 @@ impl NearRpc for MockRpc {
     async fn network_id(&self) -> Result<String, NearRpcError> {
         if self
             .network_id_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -202,7 +204,7 @@ impl NearRpc for MockRpc {
         if account_id.as_str() == TEST_RELAYER
             && self
                 .relayer_account_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -321,7 +323,9 @@ fn successful_outcome(
     let token_id = CryptoHash::hash_bytes(b"http-token-receipt");
     Ok(FinalExecutionOutcomeView {
         status: FinalExecutionStatus::SuccessValue(Vec::new()),
-        transaction: signed_transaction.into(),
+        transaction: near_primitives::views::TransactionEnvelopeView::Signed(
+            near_primitives::views::SignedTransactionView::from(signed_transaction),
+        ),
         transaction_outcome: outcome(
             transaction_hash,
             relayer,

@@ -23,6 +23,15 @@ Patch releases remain backward compatible within the current minor line.
 
 ### Changed
 
+- The pinned toolchain moves from Rust 1.94.1 to 1.100.1, including the
+  container builder image, and the NEAR crates from 0.37.4 to 0.39.1
+  (`near-jsonrpc-client` 0.24.0, `near-account-id` 3.0.0). Final outcomes now
+  carry a transaction envelope: outcome identity accepts only a signed
+  transaction and returns the typed, indeterminate
+  `UnexpectedTransactionEnvelope` for a protocol-originated external call. The
+  new `ContractNotFound` and `ExternalCallChunkShareReached` transaction
+  rejections depend on mutable chain state and stay indeterminate after
+  submission. JSON-RPC requests are unchanged on the wire.
 - Host unit-failure notices are sent once per failure episode: the first
   failure publishes, repeats stay quiet apart from a daily reminder, and the
   next success (`OnSuccess=`) publishes one recovery notice. A persistently
@@ -41,6 +50,12 @@ Patch releases remain backward compatible within the current minor line.
   legacy-v1 matcher contract test passes, and all three demo configurations
   produce unpaid 402 challenges (v2 header and body, including Base's legacy
   v1 challenge) identical to the deployed 2.30 demos.
+
+### Removed
+
+- The vendored `near-crypto` 0.37.4, its `[patch.crates-io]` entries, and its
+  `check.sh` guard. Published `near-crypto` 0.39.1 depends on `aws-lc-rs`
+  ^1.18.2, which carries the change the copy existed for.
 
 ## [0.7.1] - 2026-12-17
 

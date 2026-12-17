@@ -239,7 +239,7 @@ fn generate_relayer_is_create_new_mode_0600_and_never_prints_private_material() 
         key_path.as_os_str().to_owned(),
     ])?;
     require_failure(&second)?;
-    assert!(second.stdout.is_empty());
+    assert_eq!(second.stdout, b"");
     assert_eq!(fs::read(&key_path)?, before);
     Ok(())
 }
@@ -258,12 +258,12 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
         missing_url.into_os_string(),
     ])?;
     require_failure(&missing_migration)?;
-    assert!(missing_migration.stdout.is_empty());
+    assert_eq!(missing_migration.stdout, b"");
 
     for _ in 0..2 {
         let migration = run_admin(database.args(&["migrate"]))?;
         require_success(&migration)?;
-        assert!(migration.stdout.is_empty());
+        assert_eq!(migration.stdout, b"");
         let scrub_marker: Option<String> =
             sqlx::query_scalar("SELECT obj_description('settlements'::regclass, 'pg_class')")
                 .fetch_one(&database.scoped)
@@ -292,7 +292,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let short_pepper_create = run_admin(short_pepper_args)?;
     require_failure(&short_pepper_create)?;
-    assert!(short_pepper_create.stdout.is_empty());
+    assert_eq!(short_pepper_create.stdout, b"");
 
     let mut invalid_budget_args = database.args(&["client", "create"]);
     invalid_budget_args.extend([
@@ -307,7 +307,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let invalid_budget_create = run_admin(invalid_budget_args)?;
     require_failure(&invalid_budget_create)?;
-    assert!(invalid_budget_create.stdout.is_empty());
+    assert_eq!(invalid_budget_create.stdout, b"");
 
     let mut create_args = database.args(&["client", "create"]);
     create_args.extend([
@@ -377,7 +377,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let missing_rotate = run_admin(missing_rotate_args)?;
     require_failure(&missing_rotate)?;
-    assert!(missing_rotate.stdout.is_empty());
+    assert_eq!(missing_rotate.stdout, b"");
 
     let mut wrong_network_args = database.args(&["client", "allow-payee"]);
     wrong_network_args.extend([
@@ -392,7 +392,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let wrong_network = run_admin(wrong_network_args)?;
     require_failure(&wrong_network)?;
-    assert!(wrong_network.stdout.is_empty());
+    assert_eq!(wrong_network.stdout, b"");
 
     let mut invalid_payee_args = database.args(&["client", "allow-payee"]);
     invalid_payee_args.extend([
@@ -407,7 +407,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let invalid_payee = run_admin(invalid_payee_args)?;
     require_failure(&invalid_payee)?;
-    assert!(invalid_payee.stdout.is_empty());
+    assert_eq!(invalid_payee.stdout, b"");
 
     let mut allow_args = database.args(&["client", "allow-payee"]);
     allow_args.extend([
@@ -450,7 +450,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
     ]);
     let invalid_set_budget = run_admin(invalid_set_budget_args)?;
     require_failure(&invalid_set_budget)?;
-    assert!(invalid_set_budget.stdout.is_empty());
+    assert_eq!(invalid_set_budget.stdout, b"");
 
     let mut set_budget_args = database.args(&["client", "set-budget"]);
     set_budget_args.extend([
@@ -544,7 +544,7 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
 
     let second_revoke = run_admin(revoke_args)?;
     require_failure(&second_revoke)?;
-    assert!(second_revoke.stdout.is_empty());
+    assert_eq!(second_revoke.stdout, b"");
 
     let active_client_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM api_clients WHERE status = 'active'")

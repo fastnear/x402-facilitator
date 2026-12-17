@@ -179,7 +179,7 @@ fn transaction_error(error: JsonRpcError<RpcTransactionError>) -> NearRpcError {
             RpcTransactionError::InvalidTransaction { context },
         )) => classify_invalid_transaction(&context),
         JsonRpcError::ServerError(JsonRpcServerError::HandlerError(
-            RpcTransactionError::TimeoutError,
+            RpcTransactionError::TimeoutError(_),
         )) => NearRpcError::Timeout,
         other => NearRpcError::Request(other.to_string()),
     }
@@ -210,7 +210,12 @@ fn classify_invalid_transaction(error: &InvalidTxError) -> NearRpcError {
         | InvalidTxError::ShardCongested { .. }
         | InvalidTxError::ShardStuck { .. }
         | InvalidTxError::NotEnoughGasKeyBalance { .. }
-        | InvalidTxError::NotEnoughBalanceForDeposit { .. } => {
+        | InvalidTxError::NotEnoughBalanceForDeposit { .. }
+        // A missing call target can be created later, and a full external-call
+        // share is chunk congestion like `ShardCongested`; neither is fixed by
+        // the transaction bytes.
+        | InvalidTxError::ContractNotFound { .. }
+        | InvalidTxError::ExternalCallChunkShareReached { .. } => {
             NearRpcError::TransactionTemporarilyRejected
         }
     }
@@ -330,6 +335,7 @@ impl NearRpc for JsonRpcNearRpc {
                     account_id: contract_id,
                     method_name,
                     args: FunctionArgs::from(args),
+                    state_init: None,
                 },
             }),
         )
@@ -436,6 +442,26 @@ mod tests {
         assert!(matches!(
             classify_invalid_transaction(&InvalidTxError::InvalidSignature),
             NearRpcError::TransactionRejected
+        ));
+    }
+
+    #[test]
+    fn external_call_rejections_added_in_near_0_39_remain_indeterminate() {
+        let Ok(contract_id) = "token.near".parse() else {
+            return;
+        };
+        assert!(matches!(
+            classify_invalid_transaction(&InvalidTxError::ContractNotFound { contract_id }),
+            NearRpcError::TransactionTemporarilyRejected
+        ));
+        assert!(matches!(
+            classify_invalid_transaction(&InvalidTxError::ExternalCallChunkShareReached {
+                share: near_primitives::errors::ExternalCallChunkLimit::StorageProof {
+                    used: 2,
+                    limit: 1,
+                },
+            }),
+            NearRpcError::TransactionTemporarilyRejected
         ));
     }
 }

@@ -39,7 +39,6 @@ members = ["."]
 
 # Mirrors the root workspace patch; see vendor/README.md.
 [patch.crates-io]
-near-crypto = { path = "../vendor/near-crypto" }
 alloy-primitives = { path = "../vendor/alloy-primitives" }
 alloy-signer = { path = "../vendor/alloy-signer" }
 alloy-signer-local = { path = "../vendor/alloy-signer-local" }
