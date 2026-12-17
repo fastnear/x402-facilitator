@@ -4,6 +4,11 @@ ignore = [
   # is not reachable from normal/build dependencies. scripts/check.sh refuses
   # this exception if the edge becomes active.
   "RUSTSEC-2026-0235",
+  # curve25519-dalek 4.x enables its AVX-512 backend only under a nightly
+  # rustc; production builds are pinned stable. scripts/check.sh refuses this
+  # exception for a nightly production toolchain, a non-4.x lockfile, or an
+  # AVX-512 opt-in.
+  "RUSTSEC-2026-0620",
 ]
 
 [bans]

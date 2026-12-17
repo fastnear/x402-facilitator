@@ -819,6 +819,44 @@ mod tests {
         assert!(parse_request(&encoded(&missing_nested_version), &policy, false).is_err());
     }
 
+    /// RUSTSEC-2026-0650: before 1.0.157, `serde_json`'s `raw_value` feature
+    /// (enabled here through alloy) restarted the nesting-depth budget inside
+    /// every `$serde_json::private::RawValue` string while parsing a `Value`.
+    /// `parse_request` reads each authenticated body into a `Value`, so a body
+    /// within the 64 KiB limit could overflow a worker stack and abort the
+    /// process. A bounded parser stack makes a dependency regression fail
+    /// deterministically.
+    #[test]
+    fn nested_raw_value_tokens_cannot_overflow_the_parser_stack() {
+        const BODY_LIMIT: usize = 64 * 1024;
+        let wrap = |inner: &str| {
+            let text = format!("{}{inner}{}", "[".repeat(100), "]".repeat(100))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+        };
+        let mut body = "1".to_owned();
+        let mut layers = 0_usize;
+        loop {
+            let next = wrap(&body);
+            if next.len() > BODY_LIMIT {
+                break;
+            }
+            body = next;
+            layers += 1;
+        }
+        assert!(layers >= 40, "the body must nest far past one depth budget");
+
+        let outcome = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let policy = PaymentIdentifierConfig::default();
+                parse_request(body.as_bytes(), &policy, false).is_err()
+            })
+            .map(std::thread::JoinHandle::join);
+        assert!(matches!(outcome, Ok(Ok(true))));
+    }
+
     fn eip155_request_value() -> Value {
         serde_json::json!({
             "x402Version": 2,
