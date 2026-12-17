@@ -13,6 +13,26 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+### Added
+
+- The merchant API accepts `RPC_URL_FILE`, so an RPC URL that embeds a
+  provider access key arrives through systemd `LoadCredential` instead of the
+  configuration file. Exactly one of `RPC_URL` and `RPC_URL_FILE` must be set,
+  and validation errors never echo either value. An optional
+  `deploy/merchant/rpc-credential.conf.example` drop-in installs it.
+
+### Changed
+
+- Host unit-failure notices are sent once per failure episode: the first
+  failure publishes, repeats stay quiet apart from a daily reminder, and the
+  next success (`OnSuccess=`) publishes one recovery notice. A persistently
+  failing canary previously emailed every five minutes and buried the
+  one-time readiness alarms during the 2026-12-11 NEAR backup-RPC incident.
+- The merchant systemd unit retries indefinitely, backing off from 5 seconds
+  to 5 minutes, instead of stopping after five quick exits. The merchant
+  deliberately exits while its RPC or facilitator is not ready, and the start
+  limit had left it stopped for four days after its dependencies recovered.
+
 ## [0.7.1] - 2026-12-17
 
 ### Security

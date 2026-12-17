@@ -25,6 +25,7 @@ const MAX_CREDENTIAL_BYTES = 4096;
 const MAX_RELEASE_METADATA_BYTES = 128;
 const SYSTEMD_CREDENTIALS_ROOT = "/run/credentials";
 const FACILITATOR_CREDENTIAL_NAME = "facilitator-api-key";
+const RPC_URL_CREDENTIAL_NAME = "rpc-url";
 const RELEASE_METADATA_FILE = ".x402-merchant-release-id";
 const RELEASE_ID_PATTERN = /^(?:git-[0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$/;
 
@@ -124,7 +125,23 @@ export function loadConfig(
     "FACILITATOR_URL",
     { originOnly: true },
   );
-  const rpcUrl = httpsUrl(required(environment, "RPC_URL"), "RPC_URL");
+  // A provider URL that embeds an access key is a secret: production delivers
+  // it through systemd LoadCredential as RPC_URL_FILE rather than in the
+  // EnvironmentFile. Exactly one of the two must be set.
+  if (environment.RPC_URL !== undefined && environment.RPC_URL_FILE !== undefined) {
+    throw new Error("set exactly one of RPC_URL and RPC_URL_FILE");
+  }
+  const rpcUrl = environment.RPC_URL_FILE === undefined
+    ? httpsUrl(required(environment, "RPC_URL"), "RPC_URL")
+    : httpsUrl(
+      credentialReader(environment.RPC_URL_FILE, "RPC URL", {
+        expectedSystemdPath: expectedSystemdCredentialPath(
+          environment.CREDENTIALS_DIRECTORY,
+          RPC_URL_CREDENTIAL_NAME,
+        ),
+      }),
+      "RPC_URL_FILE",
+    );
   const resourceOrigin = httpsUrl(
     required(environment, "RESOURCE_ORIGIN"),
     "RESOURCE_ORIGIN",

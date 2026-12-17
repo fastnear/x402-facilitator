@@ -110,6 +110,66 @@ test("binds the facilitator key to systemd's exact credential path", () => {
   ]);
 });
 
+test("reads a keyed RPC URL from systemd's exact credential path", () => {
+  const credentialsDirectory = "/run/credentials/x402-merchant-api@base.service";
+  const rpcPath = `${credentialsDirectory}/rpc-url`;
+  const secretUrl = "https://rpc.example/v2/provider-access-key";
+  const reads = [];
+  const { RPC_URL: _, ...withoutRpcUrl } = environment("eip155:8453");
+  const config = loadConfig(
+    {
+      ...withoutRpcUrl,
+      CREDENTIALS_DIRECTORY: credentialsDirectory,
+      RPC_URL_FILE: rpcPath,
+    },
+    {
+      credentialReader: (...arguments_) => {
+        reads.push(arguments_);
+        return arguments_[1] === "RPC URL" ? secretUrl : "test-credential";
+      },
+    },
+  );
+  assert.equal(config.rpcUrl, secretUrl);
+  assert.deepEqual(
+    reads.find((arguments_) => arguments_[1] === "RPC URL"),
+    [rpcPath, "RPC URL", { expectedSystemdPath: rpcPath }],
+  );
+});
+
+test("requires exactly one RPC URL source and never echoes a keyed URL", () => {
+  assert.throws(
+    () => loadConfig(
+      environment("eip155:8453", { RPC_URL_FILE: "/rpc-url" }),
+      { credentialReader },
+    ),
+    /exactly one of RPC_URL and RPC_URL_FILE/,
+  );
+  const { RPC_URL: _, ...withoutRpcUrl } = environment("eip155:8453");
+  assert.throws(() => loadConfig(withoutRpcUrl, { credentialReader }), /RPC_URL/);
+
+  const secret = "provider-access-key-must-not-leak";
+  for (const badUrl of [
+    `http://rpc.example/${secret}`,
+    `https://user:${secret}@rpc.example/`,
+    `not a url ${secret}`,
+  ]) {
+    assert.throws(
+      () => loadConfig(
+        { ...withoutRpcUrl, RPC_URL_FILE: "/rpc-url" },
+        {
+          credentialReader: (_path, label) =>
+            (label === "RPC URL" ? badUrl : "test-credential"),
+        },
+      ),
+      (error) => {
+        assert.match(error.message, /RPC_URL_FILE/);
+        assert.doesNotMatch(error.message, new RegExp(secret));
+        return true;
+      },
+    );
+  }
+});
+
 test("rejects unsupported networks and noncanonical network fields", () => {
   const invalid = [
     environment("near:mainnet", { NETWORK: "near:custom" }),

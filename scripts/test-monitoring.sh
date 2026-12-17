@@ -596,4 +596,101 @@ grep -Fq 'public discovery contract check failed' \
   "$canary_discovery_failure_stderr" ||
   fail "Base discovery failure was not classified safely"
 
-echo "monitoring RPC fallback, redaction, dead-man, merchant, and discovery canary checks passed"
+# Unit-failure notices are once per failure episode: a timer unit that keeps
+# failing must not publish on every run, and its next success must publish one
+# recovery notice. Every alerting unit needs both hooks.
+alert_script="$repo_root/deploy/monitoring/x402-near-alert.sh"
+bash -n "$alert_script"
+for unit_file in x402-canary.service x402-near-backup.service \
+  x402-ebs-snapshot.service certbot-onfailure.conf; do
+  path="$repo_root/deploy/monitoring/$unit_file"
+  grep -Fqx 'OnFailure=x402-near-alert@%n.service' "$path" ||
+    fail "$unit_file lost its failure notice"
+  grep -Fqx 'OnSuccess=x402-near-recovered@%n.service' "$path" ||
+    fail "$unit_file cannot end its failure episode"
+done
+for unit_file in 'x402-near-alert@.service' 'x402-near-recovered@.service'; do
+  grep -Fqx 'StateDirectory=x402-near-alert' \
+    "$repo_root/deploy/monitoring/$unit_file" ||
+    fail "$unit_file cannot share failure-episode markers"
+done
+grep -Fqx 'ExecStart=/usr/local/bin/x402-near-alert.sh --recovered %i' \
+  "$repo_root/deploy/monitoring/x402-near-recovered@.service" ||
+  fail "recovery unit does not run the recovery mode"
+
+alert_bin="$work/alert-bin"
+alert_state="$work/alert-state"
+alert_log="$work/alert.aws"
+mkdir -p "$alert_bin" "$alert_state"
+printf '%s\n' \
+  '#!/bin/bash' \
+  '[ "${ALERT_AWS_FAIL:-0}" = 1 ] && exit 1' \
+  'subject=' \
+  'while [ "$#" -gt 0 ]; do' \
+  '  [ "$1" = --subject ] && subject=$2' \
+  '  shift' \
+  'done' \
+  'printf "%s\n" "$subject" >>"$ALERT_AWS_LOG"' \
+  >"$alert_bin/aws"
+printf '%s\n' '#!/bin/bash' 'echo test-host' >"$alert_bin/hostname"
+chmod 0755 "$alert_bin/aws" "$alert_bin/hostname"
+run_alert() {
+  PATH="$alert_bin:$PATH" \
+    ALERT_AWS_LOG="$alert_log" \
+    X402_ALERT_STATE_DIR="$alert_state" \
+    X402_ALERT_REMINDER_SECONDS="${ALERT_REMINDER:-86400}" \
+    bash "$alert_script" "$@" >/dev/null
+}
+alert_count() {
+  grep -c . "$alert_log" 2>/dev/null || true
+}
+: >"$alert_log"
+
+run_alert x402-canary.service
+[ "$(alert_count)" = 1 ] || fail "first failure did not publish"
+grep -Fqx 'x402-near unit failure: x402-canary.service' "$alert_log" ||
+  fail "first failure used the wrong subject"
+[ -f "$alert_state/x402-canary.service.failing" ] ||
+  fail "first failure did not open an episode"
+run_alert x402-canary.service
+run_alert x402-canary.service
+[ "$(alert_count)" = 1 ] || fail "repeat failures inside the reminder interval published"
+ALERT_REMINDER=0 run_alert x402-canary.service
+[ "$(alert_count)" = 2 ] || fail "an elapsed reminder interval did not publish"
+tail -n 1 "$alert_log" | grep -Fqx 'x402-near unit still failing: x402-canary.service' ||
+  fail "reminder used the wrong subject"
+run_alert x402-near-backup.service
+[ "$(alert_count)" = 3 ] || fail "an independent unit's failure was suppressed"
+run_alert --recovered x402-canary.service
+[ "$(alert_count)" = 4 ] || fail "recovery did not publish"
+tail -n 1 "$alert_log" | grep -Fqx 'x402-near unit recovered: x402-canary.service' ||
+  fail "recovery used the wrong subject"
+[ ! -e "$alert_state/x402-canary.service.failing" ] ||
+  fail "recovery did not close the episode"
+[ -f "$alert_state/x402-near-backup.service.failing" ] ||
+  fail "one unit's recovery closed another unit's episode"
+run_alert --recovered x402-canary.service
+[ "$(alert_count)" = 4 ] || fail "a success outside an episode published"
+run_alert x402-canary.service
+[ "$(alert_count)" = 5 ] || fail "a failure after recovery did not open a new episode"
+
+# A failed publish must not record the episode, so the next failure retries.
+if ALERT_AWS_FAIL=1 run_alert x402-ebs-snapshot.service 2>/dev/null; then
+  fail "a failed publish reported success"
+fi
+[ ! -e "$alert_state/x402-ebs-snapshot.service.failing" ] ||
+  fail "a failed publish still suppressed the next notice"
+run_alert x402-ebs-snapshot.service
+[ "$(alert_count)" = 6 ] || fail "the failure after a failed publish was not retried"
+
+printf 'not-a-number\n' >"$alert_state/x402-canary.service.failing"
+run_alert x402-canary.service
+[ "$(alert_count)" = 7 ] || fail "a corrupt marker hid a failure"
+for bad_unit in '../escape.service' '.hidden' 'x402 canary.service'; do
+  if run_alert "$bad_unit" 2>/dev/null; then
+    fail "unit name '$bad_unit' was accepted as a marker path"
+  fi
+done
+[ "$(alert_count)" = 7 ] || fail "a rejected unit name published"
+
+echo "monitoring RPC fallback, redaction, dead-man, merchant, discovery canary, and alert-episode checks passed"

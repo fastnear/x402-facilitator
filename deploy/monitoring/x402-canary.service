@@ -3,6 +3,7 @@ Description=x402 synthetic facilitator, demo, and merchant canaries
 After=network-online.target
 Wants=network-online.target
 OnFailure=x402-near-alert@%n.service
+OnSuccess=x402-near-recovered@%n.service
 
 [Service]
 Type=oneshot

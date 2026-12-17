@@ -7,6 +7,9 @@ ExecStart=/usr/local/bin/x402-near-alert.sh %i
 # The AWS CLI needs a writable HOME for its cache; keep it in the
 # unit-private /tmp so the sandbox stays read-only elsewhere.
 Environment=HOME=/tmp
+# One marker per failing unit lets repeat failures stay quiet until recovery.
+StateDirectory=x402-near-alert
+StateDirectoryMode=0700
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

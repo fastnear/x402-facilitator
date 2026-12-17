@@ -16,8 +16,9 @@ topic `arn:aws:sns:us-east-1:341982967115:x402-facilitator-alerts`.
 | `x402-near-metrics.{service,timer}` | `/etc/systemd/system/` | Drive the metrics push |
 | `x402-near-backup.sh` | `/usr/local/bin/` | Nightly dumps, S3 push, `BackupSuccess` signal |
 | `x402-near-backup.{service,timer}` | `/etc/systemd/system/` | Drive the nightly backup |
-| `x402-near-alert.sh` | `/usr/local/bin/` | Publish a unit failure to SNS |
+| `x402-near-alert.sh` | `/usr/local/bin/` | Publish one SNS notice per unit failure episode, a daily reminder, and a recovery notice |
 | `x402-near-alert@.service` | `/etc/systemd/system/` | `OnFailure=` target for units that need immediate notification |
+| `x402-near-recovered@.service` | `/etc/systemd/system/` | `OnSuccess=` target that closes a failure episode |
 | `certbot-onfailure.conf` | `/etc/systemd/system/certbot.service.d/x402-near-onfailure.conf` | Alert on failed certificate renewal |
 | `x402-canary.sh` | `/usr/local/bin/` | Synthetic `/verify`, discovery, demo `/work`, and unpaid merchant canaries every 5 minutes |
 | `x402-canary.{service,timer}` | `/etc/systemd/system/` | Drive the canaries (offset 2 minutes from the metrics timer) |
@@ -41,6 +42,18 @@ RPC attempts for all three currently installed instances during a broad
 provider outage.
 Backup, canary, snapshot, and certificate-renewal failures retain their
 immediate hooks.
+
+Those hooks notify once per failure episode, not once per failed run. The first
+failure publishes and records a marker under `/var/lib/x402-near-alert`
+(`StateDirectory=`); repeat failures stay quiet apart from one reminder a day,
+and the unit's next success (`OnSuccess=x402-near-recovered@%n.service`)
+publishes one recovery notice and removes the marker. A success outside a
+failure episode publishes nothing. The marker is written only after a
+successful publish, so a failed notification is retried on the next failure.
+Before this, a persistently failing canary emailed every five minutes and buried
+the one-time readiness alarms (see the
+[2026-12-17 incident](../../docs/evidence/2026-12-17-near-backup-rpc-rate-limit-incident.md)).
+The per-probe CloudWatch alarms still notify on every ALARM and OK transition.
 
 ## Nginx log rotation
 
@@ -275,7 +288,7 @@ starts warning, and well before the hard-stop halts settlement.
   `OnFailure=` SNS alert, and no `BackupSuccess` datapoint → dead-man alarm
   within a day.
 - Certificate renewal failing → `certbot.service` `OnFailure=` alert
-  immediately, and `CertDaysRemaining` decays toward the 21-day alarm as a
+  immediately (once per failure episode; recovery is announced), and `CertDaysRemaining` decays toward the 21-day alarm as a
   backstop.
 - Service unhealthy → the existing Route 53 `/readyz` health-check alarms.
 - Verify path broken while `/readyz` stays green (auth, parser, chain

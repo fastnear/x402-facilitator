@@ -2,6 +2,7 @@
 Description=x402-near nightly PostgreSQL dump
 After=postgresql.service
 OnFailure=x402-near-alert@%n.service
+OnSuccess=x402-near-recovered@%n.service
 
 [Service]
 Type=oneshot
