@@ -187,6 +187,13 @@ transport, timeout, or provider-side failure. Confirm the named reader through
 credential-safe read-only checks. Treat `chain_id_mismatch` as a configuration
 or provider-integrity incident.
 
+A keyless reader that fails while the same host answers from another network
+is usually being rate-limited by source address. Probe it from the host over
+each address family (`curl -4` and `curl -6`) without printing the URL or the
+response. Remediate by installing an authenticated URL through the
+`*_RPC_URL_FILE` credential drop-in, not by forcing an address family or
+removing the reader.
+
 For a Base signer-head transition, the protected event and metric use one of
 these fixed codes: `primary_rpc_unavailable`, `backup_rpc_unavailable`,
 `both_rpc_unavailable`, `chain_id_mismatch`, or
