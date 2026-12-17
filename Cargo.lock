@@ -6552,7 +6552,7 @@ dependencies = [
 
 [[package]]
 name = "x402-chain-eip155-provider"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -6575,7 +6575,7 @@ dependencies = [
 
 [[package]]
 name = "x402-chain-near"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6611,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "x402-near-facilitator"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "async-trait",
