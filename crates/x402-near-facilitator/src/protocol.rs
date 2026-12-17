@@ -563,11 +563,11 @@ fn validate_requirements_shape(
         ],
         path,
     )?;
+    // Absent, non-integer, and zero timeouts are all rejected.
     if object
         .get("maxTimeoutSeconds")
         .and_then(Value::as_u64)
-        .filter(|timeout| *timeout > 0)
-        .is_none()
+        .is_none_or(|timeout| timeout == 0)
     {
         return Err(RequestError::Field(path));
     }
@@ -817,6 +817,39 @@ mod tests {
             payload.remove("x402Version");
         }
         assert!(parse_request(&encoded(&missing_nested_version), &policy, false).is_err());
+    }
+
+    #[test]
+    fn requirements_need_a_positive_integer_timeout() {
+        let policy = PaymentIdentifierConfig::default();
+        assert!(parse_request(&encoded(&request_value()), &policy, false).is_ok());
+        for timeout in [
+            Some(Value::from(0)),
+            Some(Value::from(-1)),
+            Some(Value::from(1.5)),
+            Some(Value::from("60")),
+            Some(Value::Null),
+            None,
+        ] {
+            let mut request = request_value();
+            if let Some(requirements) = request
+                .get_mut("paymentRequirements")
+                .and_then(Value::as_object_mut)
+            {
+                match &timeout {
+                    Some(value) => {
+                        requirements.insert("maxTimeoutSeconds".to_owned(), value.clone());
+                    }
+                    None => {
+                        requirements.remove("maxTimeoutSeconds");
+                    }
+                }
+            }
+            assert!(
+                parse_request(&encoded(&request), &policy, false).is_err(),
+                "timeout {timeout:?} must be rejected"
+            );
+        }
     }
 
     /// RUSTSEC-2026-0650: before 1.0.157, `serde_json`'s `raw_value` feature

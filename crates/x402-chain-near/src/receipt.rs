@@ -8,7 +8,7 @@ use near_primitives::{
     types::AccountId,
     views::{
         ExecutionOutcomeWithIdView, ExecutionStatusView, FinalExecutionOutcomeView,
-        FinalExecutionStatus,
+        FinalExecutionStatus, TransactionEnvelopeView,
     },
 };
 
@@ -70,6 +70,8 @@ pub enum ReceiptValidationError {
     InvalidTransactionExecutor,
     #[error("final outcome transaction receiver does not match the payer")]
     TransactionReceiverMismatch,
+    #[error("final outcome does not carry a signed transaction")]
+    UnexpectedTransactionEnvelope,
 }
 
 impl fmt::Debug for ReceiptValidationError {
@@ -95,6 +97,7 @@ impl fmt::Debug for ReceiptValidationError {
             Self::TransactionSignerMismatch => "TransactionSignerMismatch",
             Self::InvalidTransactionExecutor => "InvalidTransactionExecutor",
             Self::TransactionReceiverMismatch => "TransactionReceiverMismatch",
+            Self::UnexpectedTransactionEnvelope => "UnexpectedTransactionEnvelope",
         };
         formatter.write_str(label)
     }
@@ -298,16 +301,22 @@ pub fn validate_final_outcome_identity(
     expected_signer: &AccountId,
     expected_receiver: &AccountId,
 ) -> Result<(), ReceiptValidationError> {
-    if outcome.transaction.hash != expected_hash {
+    // The relayer only submits signed transactions. Any other envelope, such
+    // as a protocol-originated external call, cannot be the stored
+    // submission, so its identity stays unconfirmed (indeterminate).
+    let TransactionEnvelopeView::Signed(transaction) = &outcome.transaction else {
+        return Err(ReceiptValidationError::UnexpectedTransactionEnvelope);
+    };
+    if transaction.hash != expected_hash {
         return Err(ReceiptValidationError::TransactionHashMismatch);
     }
     if outcome.transaction_outcome.id != expected_hash {
         return Err(ReceiptValidationError::TransactionOutcomeIdMismatch);
     }
-    if outcome.transaction.signer_id != *expected_signer {
+    if transaction.signer_id != *expected_signer {
         return Err(ReceiptValidationError::TransactionSignerMismatch);
     }
-    if outcome.transaction.receiver_id != *expected_receiver {
+    if transaction.receiver_id != *expected_receiver {
         return Err(ReceiptValidationError::TransactionReceiverMismatch);
     }
     if outcome.transaction_outcome.outcome.executor_id != *expected_signer {

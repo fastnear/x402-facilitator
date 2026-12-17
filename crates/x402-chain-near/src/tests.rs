@@ -22,9 +22,10 @@ use near_primitives::{
     transaction::{SignedTransaction, Transaction, TransactionV0},
     types::{AccountId, Balance, Gas},
     views::{
-        AccessKeyPermissionView, AccessKeyView, AccountView, ExecutionMetadataView,
-        ExecutionOutcomeView, ExecutionOutcomeWithIdView, ExecutionStatusView,
-        FinalExecutionOutcomeView, FinalExecutionStatus, SignedTransactionView,
+        AccessKeyPermissionView, AccessKeyView, AccountView, EccTransactionView,
+        ExecutionMetadataView, ExecutionOutcomeView, ExecutionOutcomeWithIdView,
+        ExecutionStatusView, FinalExecutionOutcomeView, FinalExecutionStatus,
+        SignedTransactionView, TransactionEnvelopeView,
     },
 };
 use serde::Deserialize;
@@ -166,6 +167,8 @@ impl MockRpc {
             storage_paid_at: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: near_primitives::account::AccountState::Initialized,
+            bootstrap_nonce: None,
         }
     }
 
@@ -558,8 +561,8 @@ fn debug_output_redacts_near_payment_and_recovery_material() -> Result<(), Box<d
     assert!(!final_block_debug.contains(&block_hash.to_string()));
 
     let outcome = successful_outcome()?;
-    let outcome_hash = outcome.transaction.hash;
-    let outcome_signer = outcome.transaction.signer_id.to_string();
+    let outcome_hash = signed(&outcome)?.hash;
+    let outcome_signer = signed(&outcome)?.signer_id.to_string();
     let lookup_debug = format!("{:?}", TransactionLookup::Final(Box::new(outcome)));
     assert!(lookup_debug.contains("TransactionLookup::Final"));
     assert!(!lookup_debug.contains(&outcome_hash.to_string()));
@@ -1964,7 +1967,7 @@ fn successful_outcome() -> Result<FinalExecutionOutcomeView, Box<dyn Error>> {
     let transaction_hash = transaction.hash;
     Ok(FinalExecutionOutcomeView {
         status: FinalExecutionStatus::SuccessValue(Vec::new()),
-        transaction,
+        transaction: TransactionEnvelopeView::Signed(transaction),
         transaction_outcome: outcome(
             transaction_hash,
             relayer,
@@ -1988,16 +1991,50 @@ fn successful_outcome() -> Result<FinalExecutionOutcomeView, Box<dyn Error>> {
     })
 }
 
+fn signed(outcome: &FinalExecutionOutcomeView) -> Result<&SignedTransactionView, Box<dyn Error>> {
+    match &outcome.transaction {
+        TransactionEnvelopeView::Signed(transaction) => Ok(transaction),
+        TransactionEnvelopeView::Unsigned(_) => {
+            Err("outcome does not carry a signed transaction".into())
+        }
+    }
+}
+
+fn signed_mut(
+    outcome: &mut FinalExecutionOutcomeView,
+) -> Result<&mut SignedTransactionView, Box<dyn Error>> {
+    match &mut outcome.transaction {
+        TransactionEnvelopeView::Signed(transaction) => Ok(transaction),
+        TransactionEnvelopeView::Unsigned(_) => {
+            Err("outcome does not carry a signed transaction".into())
+        }
+    }
+}
+
 #[test]
 fn final_outcome_identity_is_bound_to_prepared_transaction() -> Result<(), Box<dyn Error>> {
     let relayer: AccountId = "relayer.testnet".parse()?;
     let payer: AccountId = "alice.testnet".parse()?;
     let outcome = successful_outcome()?;
-    let transaction_hash = outcome.transaction.hash;
+    let transaction_hash = signed(&outcome)?.hash;
     validate_final_outcome_identity(&outcome, transaction_hash, &relayer, &payer)?;
 
+    // An outcome that does not carry a signed transaction (a protocol-level
+    // external call) can never confirm the relayer's stored submission.
+    let mut external_call = outcome.clone();
+    external_call.transaction = TransactionEnvelopeView::Unsigned(EccTransactionView {
+        contract_id: payer.clone(),
+        payload: Vec::new(),
+        transaction_id: transaction_hash,
+        state_init: None,
+    });
+    assert_eq!(
+        validate_final_outcome_identity(&external_call, transaction_hash, &relayer, &payer).err(),
+        Some(ReceiptValidationError::UnexpectedTransactionEnvelope)
+    );
+
     let mut wrong_hash = outcome.clone();
-    wrong_hash.transaction.hash = CryptoHash::hash_bytes(b"wrong-transaction");
+    signed_mut(&mut wrong_hash)?.hash = CryptoHash::hash_bytes(b"wrong-transaction");
     assert_eq!(
         validate_final_outcome_identity(&wrong_hash, transaction_hash, &relayer, &payer).err(),
         Some(ReceiptValidationError::TransactionHashMismatch)

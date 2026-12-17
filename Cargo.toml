@@ -10,10 +10,9 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.7.1"
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/fastnear/x402-facilitator"
-homepage = "https://github.com/fastnear/x402-facilitator"
 authors = ["Mike Purvis"]
 keywords = ["x402", "payments", "stablecoin", "near", "ethereum"]
 categories = ["cryptography::cryptocurrencies", "finance", "network-programming"]
@@ -29,10 +28,10 @@ clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
 hmac = "0.13"
 http = "1.5"
-near-crypto = "=0.37.4"
-near-jsonrpc-client = { version = "=0.22.0", default-features = false, features = ["rustls-tls"] }
-near-jsonrpc-primitives = "=0.37.4"
-near-primitives = "=0.37.4"
+near-crypto = "=0.39.1"
+near-jsonrpc-client = { version = "=0.24.0", default-features = false, features = ["rustls-tls"] }
+near-jsonrpc-primitives = "=0.39.1"
+near-primitives = "=0.39.1"
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
@@ -74,7 +73,6 @@ strip = "symbols"
 # crypto-bigint 0.7.11 (RUSTSEC-2026-0387); provenance and exact diff in vendor/.
 # fuzz/Cargo.toml carries the same patches. Remove both with their directories.
 [patch.crates-io]
-near-crypto = { path = "vendor/near-crypto" }
 alloy-primitives = { path = "vendor/alloy-primitives" }
 alloy-signer = { path = "vendor/alloy-signer" }
 alloy-signer-local = { path = "vendor/alloy-signer-local" }

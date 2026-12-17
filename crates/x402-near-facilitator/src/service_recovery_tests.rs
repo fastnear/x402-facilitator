@@ -163,6 +163,8 @@ impl MockRpc {
             storage_paid_at: 0,
             global_contract_hash: None,
             global_contract_account_id: None,
+            state: near_primitives::account::AccountState::Initialized,
+            bootstrap_nonce: None,
         }
     }
 }
@@ -350,7 +352,9 @@ fn final_outcome(
     }
     let mut outcome = FinalExecutionOutcomeView {
         status: FinalExecutionStatus::SuccessValue(Vec::new()),
-        transaction: signed_transaction.into(),
+        transaction: near_primitives::views::TransactionEnvelopeView::Signed(
+            near_primitives::views::SignedTransactionView::from(signed_transaction),
+        ),
         transaction_outcome: execution_outcome(
             transaction_hash,
             relayer,
@@ -359,8 +363,11 @@ fn final_outcome(
         ),
         receipts_outcome: receipts,
     };
-    if matches!(shape, OutcomeShape::WrongTransactionHash) {
-        outcome.transaction.hash = CryptoHash::hash_bytes(b"wrong-final-transaction");
+    if matches!(shape, OutcomeShape::WrongTransactionHash)
+        && let near_primitives::views::TransactionEnvelopeView::Signed(transaction) =
+            &mut outcome.transaction
+    {
+        transaction.hash = CryptoHash::hash_bytes(b"wrong-final-transaction");
     }
     Ok(outcome)
 }

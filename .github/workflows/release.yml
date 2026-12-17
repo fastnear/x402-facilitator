@@ -563,7 +563,7 @@ jobs:
             any(.components[]?;
               .name == "x402-types" and .version == "2.0.2") and
             any(.components[]?;
-              .name == "near-primitives" and .version == "0.37.4") and
+              .name == "near-primitives" and .version == "0.39.1") and
             any(.components[];
               .name == "k256" and .version == "0.14.0") and
             any(.components[];
@@ -833,7 +833,7 @@ jobs:
             any(.components[]?;
               .name == "x402-types" and .version == "2.0.2") and
             any(.components[]?;
-              .name == "near-primitives" and .version == "0.37.4") and
+              .name == "near-primitives" and .version == "0.39.1") and
             any(.components[];
               .name == "k256" and .version == "0.14.0") and
             any(.components[];
@@ -1082,7 +1082,7 @@ jobs:
             any(.components[]?;
               .name == "x402-types" and .version == "2.0.2") and
             any(.components[]?;
-              .name == "near-primitives" and .version == "0.37.4") and
+              .name == "near-primitives" and .version == "0.39.1") and
             any(.components[];
               .name == "k256" and .version == "0.14.0") and
             any(.components[];
@@ -1094,7 +1094,7 @@ jobs:
             any(.components[]?;
               .name == "x402-types" and .version == "2.0.2") and
             any(.components[]?;
-              .name == "near-primitives" and .version == "0.37.4") and
+              .name == "near-primitives" and .version == "0.39.1") and
             any(.components[];
               .name == "k256" and .version == "0.14.0") and
             any(.components[];
