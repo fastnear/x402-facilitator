@@ -13,6 +13,19 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow no longer re-runs the full gate and fuzzing on the
+  tagged commit, which must be the protected default-branch head. It verifies
+  that the merged-main CI and fuzz runs for that exact commit succeeded with
+  every required job (a skipped job is not evidence), and re-runs only the
+  dependency-policy, RustSec, and npm advisory checks, whose results change
+  over time. Binaries build alongside that check, and publication still
+  requires every gate. Provenance, SBOM attestations, the signed-tag
+  checkpoint, and the reproducible image digest are unchanged. The advisory
+  gate now lives in `scripts/check-advisories.sh`, which CI and the release
+  share.
+
 ## [0.7.2] - 2026-12-17
 
 ### Added

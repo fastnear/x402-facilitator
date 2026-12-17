@@ -590,6 +590,83 @@ def validate_asset_documents(
     return missing, asset_ids
 
 
+# The release reuses the merged-main CI and fuzz results for the exact tagged
+# commit instead of re-running them. Each workflow needs a successful push run
+# in which every listed job concluded "success": a skipped job is not
+# evidence, because pull-request classification may skip work but a push to
+# the default branch always runs everything.
+CI_EVIDENCE_WORKFLOWS: dict[str, tuple[str, ...]] = {
+    ".github/workflows/ci.yml": (
+        "Classify changed files",
+        "Rust, migrations, policy, and docs",
+        "Pinned TypeScript interoperability oracle",
+        "Build production container",
+    ),
+    ".github/workflows/fuzz.yml": (
+        "Classify changed files",
+        "Parser fuzz smoke tests",
+    ),
+}
+
+
+def verify_ci_evidence(
+    runs_document: Any,
+    jobs_by_run: dict[int, Any],
+    *,
+    commit: str,
+    branch: str,
+    repository: str,
+) -> dict[str, int]:
+    require(
+        isinstance(runs_document, dict)
+        and isinstance(runs_document.get("workflow_runs"), list),
+        "workflow runs response is invalid",
+    )
+    evidence: dict[str, int] = {}
+    for path, required_jobs in CI_EVIDENCE_WORKFLOWS.items():
+        accepted: int | None = None
+        for run in runs_document["workflow_runs"]:
+            if not isinstance(run, dict) or run.get("path") != path:
+                continue
+            run_repository = run.get("repository")
+            if (
+                run.get("head_sha") != commit
+                or run.get("event") != "push"
+                or run.get("head_branch") != branch
+                or not isinstance(run_repository, dict)
+                or run_repository.get("full_name") != repository
+                or run.get("status") != "completed"
+                or run.get("conclusion") != "success"
+                or not isinstance(run.get("id"), int)
+            ):
+                continue
+            jobs_document = jobs_by_run.get(run["id"])
+            if not isinstance(jobs_document, dict) or not isinstance(
+                jobs_document.get("jobs"), list
+            ):
+                continue
+            conclusions: dict[str, list[Any]] = {}
+            for job in jobs_document["jobs"]:
+                if isinstance(job, dict) and isinstance(job.get("name"), str):
+                    conclusions.setdefault(job["name"], []).append(
+                        job.get("conclusion")
+                    )
+            if all(
+                conclusions.get(name)
+                and all(conclusion == "success" for conclusion in conclusions[name])
+                for name in required_jobs
+            ):
+                accepted = run["id"]
+                break
+        require(
+            accepted is not None,
+            f"no successful push run of {path} with every required job "
+            f"succeeding for {commit} on {branch}",
+        )
+        evidence[path] = accepted
+    return evidence
+
+
 def write_outputs(path: Path | None, values: dict[str, str]) -> None:
     if path is None:
         return
@@ -723,6 +800,32 @@ def command_validate_labels(args: argparse.Namespace) -> None:
     validate_image_labels(actual, args.repository, args.version, args.commit)
 
 
+def command_verify_ci_evidence(args: argparse.Namespace) -> None:
+    runs = read_json(args.runs_json)
+    jobs_by_run: dict[int, Any] = {}
+    for path in args.jobs_json:
+        document = read_json(path)
+        require(
+            isinstance(document, dict) and isinstance(document.get("jobs"), list),
+            f"jobs response {path.name} is invalid",
+        )
+        run_ids = {
+            job.get("run_id") for job in document["jobs"] if isinstance(job, dict)
+        }
+        require(len(run_ids) == 1, f"jobs response {path.name} spans several runs")
+        run_id = run_ids.pop()
+        require(isinstance(run_id, int), f"jobs response {path.name} has no run")
+        jobs_by_run[run_id] = document
+    evidence = verify_ci_evidence(
+        runs,
+        jobs_by_run,
+        commit=args.commit,
+        branch=args.branch,
+        repository=args.repository,
+    )
+    print(json.dumps(evidence, sort_keys=True))
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser()
     commands = root.add_subparsers(required=True)
@@ -808,6 +911,14 @@ def parser() -> argparse.ArgumentParser:
     assets.add_argument("--missing-output", type=Path)
     assets.add_argument("--asset-map-output", type=Path)
     assets.set_defaults(handler=command_validate_assets)
+
+    ci_evidence = commands.add_parser("verify-ci-evidence")
+    ci_evidence.add_argument("--runs-json", type=Path, required=True)
+    ci_evidence.add_argument("--jobs-json", type=Path, nargs="*", default=[])
+    ci_evidence.add_argument("--commit", required=True)
+    ci_evidence.add_argument("--branch", required=True)
+    ci_evidence.add_argument("--repository", required=True)
+    ci_evidence.set_defaults(handler=command_verify_ci_evidence)
 
     labels = commands.add_parser("validate-labels")
     labels.add_argument("--labels-json", type=Path, required=True)

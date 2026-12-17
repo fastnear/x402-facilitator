@@ -203,31 +203,54 @@ jobs:
               --github-output "$GITHUB_OUTPUT"
           fi
 
-  quality:
-    name: Locked release quality gate
+  ci-evidence:
+    name: Verify merged-main CI and fuzz evidence
+    # The release guard requires the tag to name the protected default-branch
+    # head, whose push CI and fuzz runs already executed the full gate on this
+    # exact commit. Reuse that evidence instead of re-running it: every
+    # required job must have concluded "success" (a skip is not evidence).
     needs: preflight
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require successful CI and fuzz runs for the tagged commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+          BRANCH: ${{ needs.preflight.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/ci-jobs
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${COMMIT}&event=push&branch=${BRANCH}&status=completed&per_page=100" \
+            >work/ci-runs.json
+          for run_id in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' work/ci-runs.json); do
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+              >"work/ci-jobs/${run_id}.json"
+          done
+          shopt -s nullglob
+          jobs=(work/ci-jobs/*.json)
+          python3 -B scripts/release_guard.py verify-ci-evidence \
+            --runs-json work/ci-runs.json \
+            --commit "$COMMIT" \
+            --branch "$BRANCH" \
+            --repository "$GITHUB_REPOSITORY" \
+            --jobs-json "${jobs[@]}"
+
+  advisories:
+    name: Re-check advisories at release time
+    # The one gate whose answer changes after CI ran: advisory databases.
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
     permissions:
       contents: read
-    services:
-      postgres:
-        image: postgres:16-bookworm@sha256:92620daddcd947f8d5ab5ba66e848702fe443d87fed30c4cea8e389fd78dfc55
-        env:
-          POSTGRES_DB: facilitator
-          POSTGRES_USER: facilitator
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U facilitator -d facilitator"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DATABASE_URL: postgres://facilitator@127.0.0.1:5432/facilitator
-      X402_FACILITATOR_TEST_DATABASE_URL: postgres://facilitator@127.0.0.1:5432/facilitator
-      X402_RUN_NODE_CLIENT_CONFORMANCE: "1"
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -239,23 +262,14 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.17.0
-          cache: npm
-          cache-dependency-path: |
-            conformance/http-client/package-lock.json
-            crates/x402-chain-near/fixtures/package-lock.json
-            examples/merchant-api/package-lock.json
-            examples/resource-server/package-lock.json
 
-      - name: Cache Cargo
+      - name: Cache verification tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-release-tools-0.20.2-0.22.2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-release-advisory-tools-0.20.2-0.22.2-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Install verification tools
         run: |
@@ -264,171 +278,22 @@ jobs:
           command -v cargo-audit >/dev/null || \
             cargo install cargo-audit --version 0.22.2 --locked
 
-      - name: Apply migrations and physical scrub to ephemeral PostgreSQL
-        shell: bash
+      - name: Re-run dependency policy and RustSec advisories
+        env:
+          X402_REQUIRE_ADVISORY_TOOLS: "1"
+        run: sh scripts/check-advisories.sh
+
+      - name: Re-run npm advisories
         run: |
           set -euo pipefail
-          database_url_file="$(mktemp)"
-          trap 'rm -f "$database_url_file"' EXIT
-          chmod 600 "$database_url_file"
-          printf '%s\n' "$DATABASE_URL" >"$database_url_file"
-          cargo run --locked --quiet \
-            --package x402-near-facilitator \
-            --bin x402-near-admin -- \
-            migrate --database-url-file "$database_url_file"
-
-      - name: Install official HTTP client conformance dependency
-        run: |
-          npm --prefix conformance/http-client ci
-          npm --prefix conformance/http-client run check
-
-      - name: Run locked repository checks
-        run: ./scripts/check.sh
-
-      - name: Exercise packaged installer on the production OS baseline
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The unit and promotion guard intentionally require the production
-          # runtime path. setup-node keeps its managed runtime in the runner
-          # tool cache, so expose that exact binary at /usr/bin/node only for
-          # this disposable root-level integration fixture.
-          created_node_link=false
-          temporary_node_target=
-          cleanup_node_link() {
-            [ "$created_node_link" = true ] || return 0
-            [ -L /usr/bin/node ] &&
-              [ "$(readlink -f -- /usr/bin/node)" = "$temporary_node_target" ] || {
-              echo "error: temporary CI Node runtime changed unexpectedly" >&2
-              return 1
-            }
-            sudo rm -- /usr/bin/node
-          }
-          trap cleanup_node_link EXIT
-
-          if [ ! -e /usr/bin/node ] && [ ! -L /usr/bin/node ]; then
-            temporary_node_target="$(readlink -f -- "$(command -v node)")"
-            test -f "$temporary_node_target"
-            test -x "$temporary_node_target"
-            sudo ln -s -- "$temporary_node_target" /usr/bin/node
-            created_node_link=true
-          fi
-
-          sudo ./scripts/test-install-release.sh
-          systemd-analyze verify deploy/merchant/x402-merchant-api@.service
-
-      - name: Require and check TypeScript oracle fixtures
-        run: |
-          set -euo pipefail
-          fixture_dir=crates/x402-chain-near/fixtures
-          test -f "$fixture_dir/package-lock.json"
-          npm --prefix "$fixture_dir" ci
-          npm --prefix "$fixture_dir" run check
-          scripts/npm-audit-retry.py "$fixture_dir" high
-
-      - name: Audit official HTTP client dependency
-        run: scripts/npm-audit-retry.py conformance/http-client high
-
-      - name: Check runnable resource workloads
-        run: |
-          npm --prefix examples/resource-server ci
-          npm --prefix examples/resource-server run check
-          scripts/npm-audit-retry.py examples/resource-server high
-          npm --prefix examples/merchant-api ci
-          npm --prefix examples/merchant-api run check
-          scripts/npm-audit-retry.py examples/merchant-api high
-
-      - name: Validate merchant deployment assets
-        run: |
-          set -euo pipefail
-          test -x deploy/merchant/install-release.sh
-          test -x deploy/merchant/package-commit-release.sh
-          test -x deploy/merchant/promote-release.sh
-          test -x deploy/merchant/rollback-release.sh
-          sh -n deploy/merchant/install-release.sh
-          sh -n deploy/merchant/package-commit-release.sh
-          sh -n deploy/merchant/promote-release.sh
-          sh -n deploy/merchant/rollback-release.sh
-
-      - name: Lint OpenAPI
-        run: npx --yes --package=@redocly/cli@1.34.5 redocly lint docs/openapi.yaml
-
-      - name: Validate deny-by-default Nginx configuration
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
-          mkdir -p "$work/conf.d" "$work/snippets" \
-            "$work/letsencrypt/live/x402.mikedotexe.com" \
-            "$work/letsencrypt/live/merchant-near.mikedotexe.com"
-          cp deploy/nginx/x402-near-facilitator.conf "$work/conf.d/default.conf"
-          cp deploy/nginx/x402-base.conf "$work/conf.d/base.conf"
-          cp deploy/nginx/x402-base-sepolia.conf "$work/conf.d/base-sepolia.conf"
-          cp deploy/merchant/x402-merchant.conf "$work/conf.d/merchant.conf"
-          cp deploy/nginx/x402-near-proxy.conf "$work/snippets/"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj /CN=x402.mikedotexe.com \
-            -keyout "$work/letsencrypt/live/x402.mikedotexe.com/privkey.pem" \
-            -out "$work/letsencrypt/live/x402.mikedotexe.com/fullchain.pem" \
-            >/dev/null 2>&1
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj /CN=merchant-near.mikedotexe.com \
-            -keyout "$work/letsencrypt/live/merchant-near.mikedotexe.com/privkey.pem" \
-            -out "$work/letsencrypt/live/merchant-near.mikedotexe.com/fullchain.pem" \
-            >/dev/null 2>&1
-          docker run --rm \
-            --entrypoint nginx \
-            -v "$work/conf.d:/etc/nginx/conf.d:ro" \
-            -v "$work/snippets:/etc/nginx/snippets:ro" \
-            -v "$work/letsencrypt:/etc/letsencrypt:ro" \
-            nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284 \
-            -t
-
-  fuzz:
-    name: Tagged parser fuzz gate
-    needs: preflight
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install pinned fuzz toolchain
-        run: |
-          rustup show
-          rustup toolchain install nightly-2026-12-10 --profile minimal
-
-      - name: Cache Cargo fuzz dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            fuzz/target
-          key: ${{ runner.os }}-release-fuzz-0.13.2-nightly-2026-12-10-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Install pinned cargo-fuzz
-        run: command -v cargo-fuzz >/dev/null || cargo install cargo-fuzz --version 0.13.2 --locked
-
-      - name: Compile fuzz targets
-        run: cargo +nightly-2026-12-10 fuzz build
-
-      - name: Exercise signed-delegate decoder
-        run: cargo +nightly-2026-12-10 fuzz run decode_signed_delegate -- -max_total_time=20
-
-      - name: Exercise NEP-141 transfer JSON parser
-        run: cargo +nightly-2026-12-10 fuzz run decode_ft_transfer_args -- -max_total_time=20
-
-      - name: Exercise HTTP parser
-        run: cargo +nightly-2026-12-10 fuzz run parse_http_request -- -max_total_time=20
+          for prefix in conformance/http-client crates/x402-chain-near/fixtures \
+            examples/merchant-api examples/resource-server; do
+            scripts/npm-audit-retry.py "$prefix" high
+          done
 
   binaries:
     name: Build auditable native release
-    needs: [preflight, quality, fuzz]
+    needs: [preflight, ci-evidence]
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     permissions:
@@ -651,7 +516,7 @@ jobs:
 
   image:
     name: Publish auditable GHCR image
-    needs: [preflight, binaries, fuzz]
+    needs: [preflight, binaries, advisories]
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     permissions:
@@ -906,7 +771,7 @@ jobs:
 
   github-release:
     name: Verify checkpoint and publish release
-    needs: [preflight, binaries, image]
+    needs: [preflight, ci-evidence, advisories, binaries, image]
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:

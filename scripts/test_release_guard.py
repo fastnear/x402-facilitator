@@ -532,6 +532,155 @@ class ArtifactTests(unittest.TestCase):
             )
 
 
+def ci_run(run_id: int, path: str, **overrides: object) -> dict[str, object]:
+    run: dict[str, object] = {
+        "id": run_id,
+        "path": path,
+        "head_sha": COMMIT,
+        "event": "push",
+        "head_branch": "main",
+        "repository": {"full_name": REPOSITORY},
+        "status": "completed",
+        "conclusion": "success",
+    }
+    run.update(overrides)
+    return run
+
+
+def ci_jobs(run_id: int, path: str, **conclusions: str) -> dict[str, object]:
+    return {
+        "jobs": [
+            {
+                "run_id": run_id,
+                "name": name,
+                "conclusion": conclusions.get(name, "success"),
+            }
+            for name in release_guard.CI_EVIDENCE_WORKFLOWS[path]
+        ]
+    }
+
+
+CI = ".github/workflows/ci.yml"
+FUZZ = ".github/workflows/fuzz.yml"
+
+
+class CiEvidenceTests(unittest.TestCase):
+    def verify(
+        self,
+        runs: list[dict[str, object]],
+        jobs: dict[int, dict[str, object]],
+    ) -> dict[str, int]:
+        return release_guard.verify_ci_evidence(
+            {"workflow_runs": runs},
+            jobs,
+            commit=COMMIT,
+            branch="main",
+            repository=REPOSITORY,
+        )
+
+    def passing(self) -> tuple[list[dict[str, object]], dict[int, dict[str, object]]]:
+        return (
+            [ci_run(10, CI), ci_run(20, FUZZ)],
+            {10: ci_jobs(10, CI), 20: ci_jobs(20, FUZZ)},
+        )
+
+    def test_accepts_successful_push_runs_with_every_required_job(self) -> None:
+        runs, jobs = self.passing()
+        self.assertEqual(self.verify(runs, jobs), {CI: 10, FUZZ: 20})
+
+    def test_accepts_a_successful_rerun_beside_a_failed_run(self) -> None:
+        runs, jobs = self.passing()
+        runs.insert(0, ci_run(9, CI, conclusion="failure"))
+        jobs[9] = ci_jobs(9, CI)
+        self.assertEqual(self.verify(runs, jobs)[CI], 10)
+
+    def test_rejects_failed_or_incomplete_runs(self) -> None:
+        for override in (
+            {"conclusion": "failure"},
+            {"conclusion": "cancelled"},
+            {"status": "in_progress", "conclusion": None},
+        ):
+            runs, jobs = self.passing()
+            runs[0] = ci_run(10, CI, **override)
+            with self.assertRaisesRegex(release_guard.GuardError, "ci.yml"):
+                self.verify(runs, jobs)
+
+    def test_rejects_a_skipped_or_missing_required_job(self) -> None:
+        runs, jobs = self.passing()
+        jobs[10] = ci_jobs(10, CI, **{"Build production container": "skipped"})
+        with self.assertRaisesRegex(release_guard.GuardError, "ci.yml"):
+            self.verify(runs, jobs)
+        runs, jobs = self.passing()
+        jobs[20] = {"jobs": [{"run_id": 20, "name": "Classify changed files", "conclusion": "success"}]}
+        with self.assertRaisesRegex(release_guard.GuardError, "fuzz.yml"):
+            self.verify(runs, jobs)
+
+    def test_rejects_runs_for_another_event_commit_branch_or_repository(self) -> None:
+        for override in (
+            {"event": "pull_request"},
+            {"head_sha": "3" * 40},
+            {"head_branch": "release-candidate"},
+            {"repository": {"full_name": "attacker/x402-facilitator"}},
+        ):
+            runs, jobs = self.passing()
+            runs[1] = ci_run(20, FUZZ, **override)
+            with self.assertRaisesRegex(release_guard.GuardError, "fuzz.yml"):
+                self.verify(runs, jobs)
+
+    def test_rejects_a_missing_workflow_or_missing_jobs_response(self) -> None:
+        runs, jobs = self.passing()
+        with self.assertRaisesRegex(release_guard.GuardError, "fuzz.yml"):
+            self.verify(runs[:1], jobs)
+        runs, jobs = self.passing()
+        del jobs[10]
+        with self.assertRaisesRegex(release_guard.GuardError, "ci.yml"):
+            self.verify(runs, jobs)
+
+    def test_cli_reads_runs_and_per_run_job_responses(self) -> None:
+        runs, jobs = self.passing()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runs.json").write_text(
+                json.dumps({"workflow_runs": runs}), encoding="utf-8"
+            )
+            job_paths = []
+            for run_id, document in jobs.items():
+                path = root / f"jobs-{run_id}.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                job_paths.append(path)
+            args = release_guard.parser().parse_args(
+                [
+                    "verify-ci-evidence",
+                    "--runs-json",
+                    str(root / "runs.json"),
+                    "--commit",
+                    COMMIT,
+                    "--branch",
+                    "main",
+                    "--repository",
+                    REPOSITORY,
+                    "--jobs-json",
+                    *map(str, job_paths),
+                ]
+            )
+            args.handler(args)
+            empty = release_guard.parser().parse_args(
+                [
+                    "verify-ci-evidence",
+                    "--runs-json",
+                    str(root / "runs.json"),
+                    "--commit",
+                    COMMIT,
+                    "--branch",
+                    "main",
+                    "--repository",
+                    REPOSITORY,
+                ]
+            )
+            with self.assertRaises(release_guard.GuardError):
+                empty.handler(empty)
+
+
 class WorkflowPolicyTests(unittest.TestCase):
     def test_sbom_assertions_match_exact_workspace_dependency_pins(self) -> None:
         cargo = (REPOSITORY_ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -586,6 +735,24 @@ class WorkflowPolicyTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertEqual(workflow.count("uses: actions/upload-artifact@"), 2)
         self.assertEqual(workflow.count("          overwrite: true"), 2)
+
+    def test_release_reuses_ci_evidence_and_rechecks_advisories(self) -> None:
+        workflow = (
+            REPOSITORY_ROOT / ".github/workflows/release.yml"
+        ).read_text(encoding="utf-8")
+        checks = (REPOSITORY_ROOT / "scripts/check.sh").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("scripts/release_guard.py verify-ci-evidence"), 1)
+        self.assertIn("      actions: read\n", workflow)
+        self.assertIn('X402_REQUIRE_ADVISORY_TOOLS: "1"', workflow)
+        self.assertIn("run: sh scripts/check-advisories.sh", workflow)
+        self.assertIn("sh scripts/check-advisories.sh", checks)
+        needs = dict(
+            re.findall(r"(?m)^  ([a-z-]+):\n(?:    .*\n)*?    needs: (.+)$", workflow)
+        )
+        self.assertIn("ci-evidence", needs["binaries"])
+        self.assertIn("advisories", needs["image"])
+        for gate in ("ci-evidence", "advisories", "binaries", "image"):
+            self.assertIn(gate, needs["github-release"])
 
     def test_release_guard_runs_in_pull_request_ci(self) -> None:
         checks = (REPOSITORY_ROOT / "scripts/check.sh").read_text(
