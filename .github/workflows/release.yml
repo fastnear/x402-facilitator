@@ -398,7 +398,7 @@ jobs:
       - name: Install pinned fuzz toolchain
         run: |
           rustup show
-          rustup toolchain install nightly-2026-07-01 --profile minimal
+          rustup toolchain install nightly-2026-12-10 --profile minimal
 
       - name: Cache Cargo fuzz dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -409,22 +409,22 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             fuzz/target
-          key: ${{ runner.os }}-release-fuzz-0.13.2-nightly-2026-07-01-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-release-fuzz-0.13.2-nightly-2026-12-10-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Install pinned cargo-fuzz
         run: command -v cargo-fuzz >/dev/null || cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Compile fuzz targets
-        run: cargo +nightly-2026-07-01 fuzz build
+        run: cargo +nightly-2026-12-10 fuzz build
 
       - name: Exercise signed-delegate decoder
-        run: cargo +nightly-2026-07-01 fuzz run decode_signed_delegate -- -max_total_time=20
+        run: cargo +nightly-2026-12-10 fuzz run decode_signed_delegate -- -max_total_time=20
 
       - name: Exercise NEP-141 transfer JSON parser
-        run: cargo +nightly-2026-07-01 fuzz run decode_ft_transfer_args -- -max_total_time=20
+        run: cargo +nightly-2026-12-10 fuzz run decode_ft_transfer_args -- -max_total_time=20
 
       - name: Exercise HTTP parser
-        run: cargo +nightly-2026-07-01 fuzz run parse_http_request -- -max_total_time=20
+        run: cargo +nightly-2026-12-10 fuzz run parse_http_request -- -max_total_time=20
 
   binaries:
     name: Build auditable native release
