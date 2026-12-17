@@ -1,4 +1,7 @@
 version: 2
+# Monthly, grouped updates keep the queue reviewable: each Dependabot pull
+# request runs the full CI gate, and under strict up-to-date branch protection
+# every merge re-runs the others. Security updates are not on this schedule.
 updates:
   # Every cargo PR must update both lockfiles: the fuzz workspace resolves the
   # same path crates and exact NEAR pins as the production workspace, so a PR
@@ -11,7 +14,7 @@ updates:
       - /
       - /fuzz
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 5
     groups:
       rust:
@@ -19,30 +22,45 @@ updates:
   - package-ecosystem: npm
     directory: /crates/x402-chain-near/fixtures
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /conformance/http-client
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /examples/resource-server
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /examples/merchant-api
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
