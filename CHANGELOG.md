@@ -13,6 +13,30 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-17
+
+### Security
+
+- Updated both Cargo lockfiles to `serde_json` 1.0.157, `url` 2.5.9, and
+  `form_urlencoded` 1.2.3. RUSTSEC-2026-0650 was reachable: with the
+  `raw_value` feature (enabled through Alloy), parsing a `Value` restarted the
+  128-level nesting budget inside each `$serde_json::private::RawValue`
+  string. The request parser reads every authenticated `/verify` and
+  `/settle` body into a `Value`, so a crafted body within the 64 KiB limit
+  could overflow a worker stack and abort the process. API-key
+  authentication still precedes parsing, and the settlement journal keeps
+  funds safe across a restart. A bounded-stack regression test now aborts
+  deterministically if either lockfile regresses. RUSTSEC-2026-0649,
+  RUSTSEC-2026-0659, and RUSTSEC-2026-0592 are resolved by the same
+  updates; this workspace's code does not deserialize `RawValue` from a map,
+  use bool-keyed maps, or call `Url::origin()`.
+- Added a guarded RUSTSEC-2026-0620 exception for `curve25519-dalek` 4.1.3,
+  which `ed25519-dalek` 2.x requires through `near-crypto`. Its affected
+  AVX-512 backend is selected only under a nightly compiler; the fix exists
+  only in 5.1. `scripts/check.sh` refuses the exception if a production
+  toolchain becomes nightly, the production lockfile leaves the 4.x line, or
+  any build opts into AVX-512. The nightly fuzz harness is development-only.
+
 ### Added
 
 - An offline merchant-offer preflight in the HTTP conformance harness. It
@@ -21,6 +45,12 @@ Patch releases remain backward compatible within the current minor line.
   boundary, and the pinned official schema/matcher. It neither contacts a
   merchant/facilitator nor accepts a credential or payment authorization.
   The full local and CI/release gates run its regression tests.
+
+### Changed
+
+- The CI and fuzz workflows no longer run on a weekly schedule. They run on
+  pull requests, pushes to `main`, and manual dispatch; Dependabot pull
+  requests continue to surface new advisories.
 
 ## [0.7.0] - 2026-11-13
 
@@ -468,7 +498,9 @@ store, leadership, HTTP) at every step.
 Initial hardened NEAR-only release lineage (durable journal, dual-RPC
 reconciliation, leadership failover, sponsorship budgets). See git history.
 
-[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/fastnear/x402-facilitator/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/fastnear/x402-facilitator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/fastnear/x402-facilitator/compare/v0.5.6...v0.6.0
 [0.5.6]: https://github.com/fastnear/x402-facilitator/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/fastnear/x402-facilitator/compare/v0.5.4...v0.5.5
