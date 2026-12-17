@@ -36,6 +36,9 @@ Patch releases remain backward compatible within the current minor line.
   only in 5.1. `scripts/check.sh` refuses the exception if a production
   toolchain becomes nightly, the production lockfile leaves the 4.x line, or
   any build opts into AVX-512. The nightly fuzz harness is development-only.
+- Updated `viem` to 2.58.14 in both example applications, resolving `ws`
+  8.23.1 (GHSA-37g9-w4hg-h9qr, unbounded automatic pong responses). The
+  deployed demo and merchant workloads pick this up on their next release.
 
 ### Added
 
