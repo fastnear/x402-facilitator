@@ -62,6 +62,14 @@ and `git diff --check`. It also runs `cargo-deny` and `cargo-audit` when
 installed; CI remains authoritative for missing dependency-policy tools and
 its additional packaging and deployment checks.
 
+Pull requests skip work their changes cannot affect, using
+`scripts/ci-classify-changes.sh`. A change limited to Markdown under `docs/`
+or at the top level runs only the documentation gate. The container build
+needs a container input to change, and parser fuzzing needs a Rust input to
+change. The compiled-in `docs/openapi.yaml`, `docs/catalog/`, and
+`migrations/` count as code. Pushes to `main`, manual runs, workflow edits,
+and a failed classification always run everything.
+
 No funded RPC call or broadcast belongs in the local or CI gate.
 
 ## Design rules
