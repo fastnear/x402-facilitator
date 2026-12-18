@@ -516,7 +516,12 @@ jobs:
 
   image:
     name: Publish auditable GHCR image
-    needs: [preflight, binaries, advisories]
+    # Builds alongside the native binaries: it uses none of their outputs.
+    # It still waits for the merged-main CI evidence and the release-time
+    # advisory checks before pushing, and publication requires every job.
+    # As before, an immutable version tag can exist before the GitHub release
+    # is published; the exact-source resume path handles a retry.
+    needs: [preflight, ci-evidence, advisories]
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     permissions:

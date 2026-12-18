@@ -74,6 +74,24 @@ promotion:
    readiness, then perform the approved acceptance drill; and
 9. promote mainnet only after reviewing the dated testnet evidence.
 
+The reference deployment runs these steps with `deploy/rollout.sh vX.Y.Z` from
+an operator checkout (`X402_ROLLOUT_SSH=user@host`). It stops at the first
+failed gate and prints the previous targets for rollback. In order it runs:
+
+- admission: checksums, the manifest source, provenance and SBOM attestations,
+  and installers and example applications identical to the signed tag;
+- preflight: zero nonterminal settlements, and a backup checkpoint whose dumps
+  decode and reach S3;
+- the immutable install;
+- testnet, Base, then mainnet facilitator promotions, each with readiness, the
+  public verifier, and readiness samples, plus a testnet canary `/verify`;
+- merchant promotion with the live regression;
+- one-at-a-time demo restarts that must reproduce their pre-upgrade unpaid 402;
+- final validation, including the next scheduled canary.
+
+`--check-only` runs admission and preflight read-only. The script contains no
+migration step; follow the manual procedure above for a release that adds one.
+
 Never describe a promotion or canary as complete without a dated record under
 `docs/evidence/`.
 

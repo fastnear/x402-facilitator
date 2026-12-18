@@ -22,6 +22,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       container: ${{ steps.classify.outputs.container }}
+      gate: ${{ steps.classify.outputs.gate }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,11 +69,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pinned Rust toolchain
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs'
         run: rustup show
 
       - name: Install pinned Node.js
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.17.0
@@ -83,7 +84,7 @@ jobs:
             examples/resource-server/package-lock.json
 
       - name: Cache Cargo
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -99,7 +100,7 @@ jobs:
             ${{ runner.os }}-cargo-tools-0.20.2-0.22.2-
 
       - name: Install verification tools
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: |
           command -v cargo-deny >/dev/null || \
             cargo install cargo-deny --version 0.20.2 --locked
@@ -107,7 +108,7 @@ jobs:
             cargo install cargo-audit --version 0.22.2 --locked
 
       - name: Apply migrations and physical scrub to ephemeral PostgreSQL
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         shell: bash
         run: |
           set -euo pipefail
@@ -121,17 +122,17 @@ jobs:
             migrate --database-url-file "$database_url_file"
 
       - name: Install official HTTP client conformance dependency
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: |
           npm --prefix conformance/http-client ci
           npm --prefix conformance/http-client run check
 
       - name: Run repository checks
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: ./scripts/check.sh
 
       - name: Exercise packaged installer on the production OS baseline
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         shell: bash
         run: |
           set -euo pipefail
@@ -164,11 +165,11 @@ jobs:
           systemd-analyze verify deploy/merchant/x402-merchant-api@.service
 
       - name: Audit official HTTP client dependency
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: scripts/npm-audit-retry.py conformance/http-client high
 
       - name: Check runnable resource workloads
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: |
           npm --prefix examples/resource-server ci
           npm --prefix examples/resource-server run check
@@ -178,7 +179,7 @@ jobs:
           scripts/npm-audit-retry.py examples/merchant-api high
 
       - name: Validate merchant deployment assets
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: |
           set -euo pipefail
           test -x deploy/merchant/install-release.sh
@@ -191,11 +192,11 @@ jobs:
           sh -n deploy/merchant/rollback-release.sh
 
       - name: Lint OpenAPI
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: npx --yes --package=@redocly/cli@1.34.5 redocly lint docs/openapi.yaml
 
       - name: Validate deny-by-default Nginx configuration
-        if: needs.changes.outputs.docs_only != 'true'
+        if: needs.changes.outputs.gate != 'docs' && needs.changes.outputs.gate != 'release'
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
@@ -236,13 +237,29 @@ jobs:
       # skip the steps above; the documentation gate and whitespace check still
       # run so this required check stays meaningful.
       - name: Check documentation only
-        if: needs.changes.outputs.docs_only == 'true'
+        if: needs.changes.outputs.gate == 'docs'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           git fetch --quiet --depth=1 origin "$BASE_SHA"
           git diff --check "$BASE_SHA" HEAD
+          python3 scripts/check-docs.py
+
+      # A pure lockstep version bump (scripts/ci-release-prep.py) changes no
+      # code: prove both lockfiles still resolve and the release guard and docs
+      # hold. The push to main runs the full gate, which the release requires.
+      - name: Check release preparation only
+        if: needs.changes.outputs.gate == 'release'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 origin "$BASE_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          cargo metadata --locked --format-version 1 >/dev/null
+          cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+          python3 -B scripts/test_release_guard.py
           python3 scripts/check-docs.py
 
   oracle:
