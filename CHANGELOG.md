@@ -13,6 +13,25 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+### Added
+
+- `deploy/rollout.sh` runs the reference deployment's gated rollout. It covers
+  admission, preflight with a verified backup checkpoint, the immutable
+  install, facilitator promotions (testnet first, with a canary `/verify`),
+  merchants with their live regression, and demos that must reproduce their
+  pre-upgrade unpaid 402, then final validation. It stops at the first failed
+  gate. `--check-only` runs admission and preflight read-only.
+
+### Changed
+
+- The release builds the container image alongside the native binaries; the
+  image still waits for the CI evidence and advisory checks, and publication
+  still requires every job.
+- Pull-request CI skips the container build when only Rust source changed.
+  Pushes to `main` still build it, and the release requires that evidence. A
+  pure lockstep version bump runs only lockfile, release-guard, and
+  documentation checks.
+
 ## [0.7.3] - 2026-12-17
 
 ### Changed

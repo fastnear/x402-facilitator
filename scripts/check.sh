@@ -27,6 +27,7 @@ python3 -B scripts/test_release_guard.py
 bash scripts/test-monitoring.sh
 bash scripts/test-ci-classify.sh
 bash scripts/test-ci-release-prep.sh
+bash -n deploy/rollout.sh
 python3 scripts/check-docs.py
 
 git diff --check
