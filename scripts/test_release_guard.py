@@ -750,6 +750,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             re.findall(r"(?m)^  ([a-z-]+):\n(?:    .*\n)*?    needs: (.+)$", workflow)
         )
         self.assertIn("ci-evidence", needs["binaries"])
+        self.assertIn("ci-evidence", needs["image"])
         self.assertIn("advisories", needs["image"])
         for gate in ("ci-evidence", "advisories", "binaries", "image"):
             self.assertIn(gate, needs["github-release"])
