@@ -115,6 +115,8 @@ pub(crate) enum StatusScript {
     },
     /// A status that describes another deposit address.
     OtherDeposit,
+    /// A different origin amount for the same address and destination.
+    OtherAmountIn,
     NotFound,
     Error(u16),
 }
@@ -130,7 +132,7 @@ pub(crate) enum Call {
 struct MockState {
     quote: QuoteScript,
     status: StatusScript,
-    /// Echoed quote requests by lowercase deposit address.
+    /// Complete quote responses by lowercase deposit address.
     quotes: HashMap<String, Value>,
     calls: Vec<Call>,
     signer: Option<SecretKey>,
@@ -221,19 +223,23 @@ impl MockOneClick {
     }
 }
 
-fn held_quote(deposit_address: &str, amount_in: &str) -> Value {
+fn held_quote(deposit_address: &str, amount_in: &str, request: &Value) -> Value {
+    let cutoff = request["deadline"]
+        .as_str()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|time| time + chrono::Duration::days(1));
     json!({
         "amountIn": amount_in,
         "amountInFormatted": "1.005333",
         "amountInUsd": "1.005019336104",
         "minAmountIn": "1000306",
-        "amountOut": "1000000",
+        "amountOut": request["amount"],
         "amountOutFormatted": "1.0",
         "amountOutUsd": "0.999688000000",
-        "minAmountOut": "1000000",
+        "minAmountOut": request["amount"],
         "timeEstimate": 37,
-        "deadline": "2026-09-24T10:10:00.000Z",
-        "timeWhenInactive": "2026-09-24T10:10:00.000Z",
+        "deadline": cutoff,
+        "timeWhenInactive": cutoff,
         "depositAddress": deposit_address,
         "refundFee": "2400",
         "withdrawFee": "0",
@@ -278,7 +284,7 @@ async fn quote(
     if matches!(state.quote, QuoteScript::OtherRecipient) {
         echo["recipient"] = json!("attacker.near");
     }
-    let mut held = held_quote(deposit_address, amount_in);
+    let mut held = held_quote(deposit_address, amount_in, &echo);
     if matches!(state.quote, QuoteScript::WithMemo) {
         held["depositMemo"] = json!("12345");
     }
@@ -299,10 +305,9 @@ async fn quote(
             response["signature"] = json!(signer.sign(message.as_bytes()).to_string());
         }
     }
-    state.quotes.insert(
-        deposit_address.to_ascii_lowercase(),
-        response["quoteRequest"].clone(),
-    );
+    state
+        .quotes
+        .insert(deposit_address.to_ascii_lowercase(), response.clone());
     (StatusCode::CREATED, axum::Json(response))
 }
 
@@ -317,14 +322,13 @@ async fn status(
         StatusCode::NOT_FOUND,
         axum::Json(json!({ "message": "Deposit address not found" })),
     );
-    let Some(mut held_request) = state
+    let Some(mut held) = state
         .quotes
         .get(&deposit_address.to_ascii_lowercase())
         .cloned()
     else {
         return not_found;
     };
-    let mut reported_deposit = deposit_address.as_str();
     let mut hashes = json!([{ "hash": DESTINATION_TRANSACTION, "explorerUrl": "" }]);
     let state_word = match state.status {
         StatusScript::NotFound => return not_found,
@@ -344,22 +348,25 @@ async fn status(
             field,
             value,
         } => {
-            held_request[field] = json!(value);
+            held["quoteRequest"][field] = json!(value);
+            if field == "amount" {
+                held["quote"]["amountOut"] = json!(value);
+                held["quote"]["minAmountOut"] = json!(value);
+            }
             state
         }
         StatusScript::OtherDeposit => {
-            reported_deposit = "0x00000000000000000000000000000000000000aa";
+            held["quote"]["depositAddress"] = json!("0x00000000000000000000000000000000000000aa");
+            "SUCCESS"
+        }
+        StatusScript::OtherAmountIn => {
+            held["quote"]["amountIn"] = json!("1005334");
             "SUCCESS"
         }
     };
     let body = json!({
         "correlationId": "5d5e4c2c-6b1e-4d1e-9a39-3e2b4f1a7c10",
-        "quoteResponse": {
-            "timestamp": "2026-09-23T10:05:00.123Z",
-            "signature": "ed25519:unsigned",
-            "quoteRequest": held_request,
-            "quote": held_quote(reported_deposit, "1005333"),
-        },
+        "quoteResponse": held,
         "status": state_word,
         "updatedAt": "2026-09-23T10:06:00.000Z",
         "swapDetails": {
@@ -491,23 +498,19 @@ impl MemoryLedger {
             return Err(LedgerUnavailable);
         }
         let mut rows = lock(&self.rows);
-        if let Some(existing) = rows.iter().find(|row| row.key == claim.consumption_key) {
-            let same_request = existing.client == claim.client
-                && existing.identifier.is_some()
-                && existing.identifier.as_deref() == claim.payment_identifier
-                && existing.fingerprint == *claim.fingerprint;
-            return Ok(if same_request {
-                ClaimOutcome::Replay(existing.response.clone())
-            } else {
-                ClaimOutcome::Duplicate
-            });
-        }
         if let Some(identifier) = claim.payment_identifier
-            && rows.iter().any(|row| {
+            && let Some(existing) = rows.iter().find(|row| {
                 row.client == claim.client && row.identifier.as_deref() == Some(identifier)
             })
         {
-            return Ok(ClaimOutcome::IdentifierConflict);
+            return Ok(if existing.fingerprint == *claim.fingerprint {
+                ClaimOutcome::Replay(existing.response.clone())
+            } else {
+                ClaimOutcome::IdentifierConflict
+            });
+        }
+        if rows.iter().any(|row| row.key == claim.consumption_key) {
+            return Ok(ClaimOutcome::Duplicate);
         }
         if self.clock.load(Ordering::SeqCst) > claim.credential_expiry {
             return Ok(ClaimOutcome::Expired);

@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: x402 exact-payment facilitator for NEAR and Base
-  version: 0.6.0
+  version: 0.8.0
   description: |
     Authenticated x402 facilitator for exact Circle USDC payments on NEAR and
     Base. Each process is pinned to one network and one canonical asset.
@@ -11,7 +11,10 @@ info:
     standard-base64 Borsh classic NEP-366 SignedDelegateAction; EVM carries an
     ERC-3009 authorization and payer signature. Unknown fields are rejected at
     every parsed level outside the explicitly extensible `extra`, `extensions`,
-    and extension-schema maps.
+    and extension-schema maps. Duplicate JSON members at any depth or
+    inconsistent envelope and payload versions are malformed (400).
+    Direct settlement rejects delivery selectors on either entry. A direct
+    Base entry may omit assetTransferMethod or specify eip3009.
 
     For NEAR, this release selects the implemented `delegate` route only when
     `extra.assetTransferMethod` is absent on both the accepted and requirements
@@ -579,6 +582,7 @@ components:
       type: object
       additionalProperties: true
       properties:
+        assetDeliveryMethod: false
         assetTransferMethod:
           $ref: "#/components/schemas/NearAssetTransferMethod"
     EvmNetwork:
@@ -709,6 +713,10 @@ components:
       required: [name, version]
       additionalProperties: true
       properties:
+        assetDeliveryMethod: false
+        assetTransferMethod:
+          type: string
+          const: eip3009
         name:
           type: string
           minLength: 1
@@ -910,6 +918,7 @@ components:
       required: [assetTransferMethod, bindingMode, assetDeliveryMethod, paymentFlow, destination]
       additionalProperties: true
       properties:
+        depositMemo: false
         assetTransferMethod:
           type: string
           const: transaction-proof
@@ -978,6 +987,10 @@ components:
           description: Deposit window, within the range the instance quotes
         extra:
           $ref: "#/components/schemas/NearIntentsUnquotedExtra"
+          not:
+            anyOf:
+              - required: [operationToken]
+              - required: [refundDeadline]
     NearIntentsQuotedRequirements:
       type: object
       description: The unquoted entry with the quote applied; `accepted` on the transfer round

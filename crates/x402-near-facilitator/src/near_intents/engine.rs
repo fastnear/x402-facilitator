@@ -177,7 +177,7 @@ pub trait Ledger: Sync {
 pub enum OriginTransfer {
     /// No reader has the transaction.
     NotFound,
-    /// Included, but not yet agreed at the required confirmation depth.
+    /// Known, but not yet agreed at the required confirmation depth.
     Pending,
     /// The transaction reverted.
     Reverted,
@@ -553,7 +553,7 @@ impl NearIntents {
         };
         // A deposit address that is not an address on the origin network can
         // never be paid or redeemed. It is never served.
-        if !is_evm_address(&quote.deposit_address) {
+        if !request::is_usable_evm_address(&quote.deposit_address) {
             tracing::warn!(reason = "deposit_address", "1Click quote was not usable");
             let (code, message) = ONECLICK_UNAVAILABLE;
             return Settlement::unavailable(ROUND, code, message);
@@ -608,10 +608,6 @@ impl NearIntents {
         let client = caller.client;
         let payment_identifier = caller.payment_identifier;
         let terms = &round.terms;
-        let route = match self.route(terms) {
-            Ok(route) => route,
-            Err(rejection) => return self.rejected(ROUND, rejection),
-        };
         let consumption_key = round.consumption_key();
         let mut hasher = Sha256::new();
         hasher.update(CONSUMPTION_HASH_DOMAIN);
@@ -649,6 +645,12 @@ impl NearIntents {
                 }
             }
         }
+        // Current limits govern new settlements, never retrieval of an
+        // already committed receipt after a configuration change.
+        let route = match self.route(terms) {
+            Ok(route) => route,
+            Err(rejection) => return self.rejected(ROUND, rejection),
+        };
         if !caller.accepting {
             let (code, message) = INTERNAL_UNAVAILABLE;
             return Settlement::unavailable(ROUND, code, message);
@@ -759,11 +761,11 @@ impl NearIntents {
                 return Settlement::unavailable(ROUND, code, message);
             }
         };
-        if delivery
+        if !delivery
             .terms
             .deposit_address
-            .as_deref()
-            .is_some_and(|address| !address.eq_ignore_ascii_case(&round.pay_to))
+            .eq_ignore_ascii_case(&round.pay_to)
+            || delivery.terms.amount_in != round.amount
         {
             tracing::warn!(reason = "other_deposit", "1Click status was not usable");
             let (code, message) = ONECLICK_UNAVAILABLE;
@@ -1243,6 +1245,10 @@ mod tests {
             QuoteScript::Status(429),
             QuoteScript::OtherRecipient,
             QuoteScript::Quote {
+                deposit_address: "0x0000000000000000000000000000000000000000",
+                amount_in: "1005333",
+            },
+            QuoteScript::Quote {
                 deposit_address: "bc1q873cxltdc560dth6tpwqpehq9uvhxxcdgwnmnw",
                 amount_in: "1005333",
             },
@@ -1639,7 +1645,11 @@ mod tests {
             fixture.mock.set_status(StatusScript::Held {
                 state: "SUCCESS",
                 field,
-                value: "something-else",
+                value: if field == "amount" {
+                    "1000001"
+                } else {
+                    "something-else"
+                },
             });
             let settlement = fixture.settle(&request).await;
             assert_eq!(
@@ -1662,6 +1672,7 @@ mod tests {
             StatusScript::NotFound,
             StatusScript::State("EXPIRED"),
             StatusScript::OtherDeposit,
+            StatusScript::OtherAmountIn,
         ] {
             fixture.mock.set_status(script);
             let settlement = fixture.settle(&request).await;
@@ -1777,6 +1788,34 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes)?,
             protocol(&settled)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_survives_changes_to_the_minimum_and_deposit_window() -> TestResult {
+        let mut fixture = Fixture::start().await?;
+        let request = fixture.quoted_transfer().await?;
+        let identifier = Some("payment_intents_000000000001");
+        let first = fixture.settle_at(&request, identifier, now()).await;
+        let Outcome::Protocol(receipt) = first.outcome else {
+            return Err("expected a receipt".into());
+        };
+        assert!(receipt.success);
+        fixture.engine.settings.minimum_amount = 2_000_000;
+        fixture.engine.settings.max_deposit_window_seconds = 100;
+        fixture.mock.clear_calls();
+        let reads = fixture.reader.calls();
+        let replay = fixture.settle_at(&request, identifier, now()).await;
+        let Outcome::Replay(bytes) = replay.outcome else {
+            return Err("expected a replay after the change of limits".into());
+        };
+        assert_eq!(bytes, serde_json::to_vec(&receipt)?);
+        assert_eq!(fixture.reader.calls(), reads);
+        assert_eq!(fixture.mock.calls(), []);
+        assert_eq!(
+            fixture.settle(&request).await.result,
+            "invalid_payment_requirements"
         );
         Ok(())
     }

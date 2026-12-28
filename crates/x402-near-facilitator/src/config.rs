@@ -735,14 +735,16 @@ impl NearIntentsConfig {
             );
         }
         if let Some(referral) = &self.referral
-            && (referral.is_empty()
-                || referral.len() > 64
-                || !referral
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)))
+            && (referral.len() > 57
+                || referral.split(['-', '_', '.']).any(|part| {
+                    part.is_empty()
+                        || !part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                }))
         {
             return invalid(
-                "near_intents.referral must be 1..=64 characters of letters, digits, '-', '_' or '.'",
+                "near_intents.referral must be 1..=57 lowercase letters or digits with single '-', '_' or '.' separators",
             );
         }
         Ok(())
@@ -1425,7 +1427,16 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        for referral in ["", "has space", "x".repeat(65).as_str(), "semi;colon"] {
+        for referral in [
+            "",
+            "has space",
+            "x".repeat(58).as_str(),
+            "semi;colon",
+            "FastNEAR",
+            "-bad",
+            "bad_",
+            "bad.-tag",
+        ] {
             assert!(
                 base_mainnet_with(|block| block.referral = Some(referral.to_owned()))
                     .validate()

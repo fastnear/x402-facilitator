@@ -18,7 +18,7 @@ use super::{
 };
 use crate::config::ChainKind;
 use crate::near_intents::engine::{
-    Claim as Consumption, ClaimOutcome as ConsumptionOutcome, DestinationRoute,
+    Claim as Consumption, ClaimOutcome as ConsumptionOutcome, DestinationRoute, Ledger,
 };
 use crate::store::EvmPreparedJournalEntry;
 
@@ -1909,6 +1909,49 @@ async fn near_intents_destination_rows_count_as_policy_only_when_the_method_is_e
 }
 
 #[tokio::test]
+async fn near_intents_does_not_quote_against_a_read_only_store() -> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _) = seeded_store(&database).await?;
+    let route = intents_route("merchant.near");
+    database
+        .store
+        .allow_near_intents_destination(client.id, &route)
+        .await?;
+    let options = database
+        .pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("default_transaction_read_only", "on")]);
+    let read_only = PgStore {
+        pool: PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?,
+    };
+    assert!(
+        read_only
+            .near_intents_destination_allowed(client.id, &route)
+            .await?
+    );
+    assert!(
+        read_only
+            .destination_allowed(client.id, &route)
+            .await
+            .is_err()
+    );
+    assert!(
+        !read_only
+            .operationally_ready(BASE_MAINNET, BASE_USDC, true)
+            .await?
+    );
+    read_only.pool.close().await;
+    database.cleanup().await
+}
+
+#[tokio::test]
 async fn an_instance_without_near_intents_never_reads_its_tables() -> TestResult {
     let Some(database) = TestDatabase::new().await? else {
         return Ok(());
@@ -1928,7 +1971,23 @@ async fn an_instance_without_near_intents_never_reads_its_tables() -> TestResult
     // nothing on them: a statement that never names a table needs neither
     // the table nor a privilege on it. Every instance that leaves the method
     // off must keep its readiness check working in exactly that state.
-    sqlx::query("DROP TABLE near_intents_destinations, near_intents_consumptions")
+    let route = intents_route("merchant.near");
+    store
+        .allow_near_intents_destination(client.id, &route)
+        .await?;
+    assert!(store.destination_allowed(client.id, &route).await?);
+    sqlx::query("DROP TABLE near_intents_consumptions")
+        .execute(&database.pool)
+        .await?;
+    assert!(store.destination_allowed(client.id, &route).await.is_err());
+    // A valid payee alone cannot make it safe to issue a cross-chain quote
+    // when consuming that quote is impossible.
+    assert!(
+        !store
+            .operationally_ready(BASE_MAINNET, BASE_USDC, true)
+            .await?
+    );
+    sqlx::query("DROP TABLE near_intents_destinations")
         .execute(&database.pool)
         .await?;
     assert!(
@@ -2053,19 +2112,25 @@ async fn near_intents_claim_is_single_use_and_replays_only_the_same_identified_r
             .is_none()
     );
 
-    // Anything else presenting the redeemed instrument is a duplicate: a
-    // different request, no identifier, another identifier, another client.
+    // The engine can miss a concurrent winner during its initial lookup.
+    // Reusing its identifier with a changed request must still be a conflict.
     let other_fingerprint = [0x42_u8; 32];
     let other_identifier = "payment_intents_000000000002";
+    assert_eq!(
+        store
+            .claim_near_intents(&consumption(
+                key,
+                client.id,
+                Some(identifier),
+                &other_fingerprint,
+                receipt,
+                open,
+            ))
+            .await?,
+        ConsumptionOutcome::IdentifierConflict
+    );
+    // No identifier, another identifier or another client cannot replay.
     for duplicate in [
-        consumption(
-            key,
-            client.id,
-            Some(identifier),
-            &other_fingerprint,
-            receipt,
-            open,
-        ),
         consumption(key, client.id, None, &fingerprint, receipt, open),
         consumption(
             key,

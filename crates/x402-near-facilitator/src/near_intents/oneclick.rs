@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::jcs;
+use super::request::{is_usable_evm_address, positive_amount};
 
 /// The largest response body this client reads.
 const MAX_RESPONSE_BYTES: usize = 262_144;
@@ -265,8 +266,9 @@ pub struct DeliveryTerms {
     pub amount: String,
     pub recipient: String,
     pub refund_to: String,
-    /// The deposit address the quote allocated, when the status carries it.
-    pub deposit_address: Option<String>,
+    /// The held quote must identify the very instrument we issued.
+    pub deposit_address: String,
+    pub amount_in: String,
 }
 
 /// 1Click's view of one deposit address.
@@ -281,7 +283,7 @@ pub struct Delivery {
 /// The answer to a status request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatusOutcome {
-    Found(Delivery),
+    Found(Box<Delivery>),
     /// 1Click does not know the deposit address.
     UnknownDeposit,
 }
@@ -318,6 +320,8 @@ impl OneClickClient {
             .user_agent(USER_AGENT)
             .timeout(timeout)
             .connect_timeout(timeout)
+            // Even protocol-level retries are inappropriate for allocation.
+            .retry(reqwest::retry::never())
             // The partner key must never follow a redirect to another host.
             .redirect(reqwest::redirect::Policy::none())
             .https_only(base.scheme() == "https")
@@ -380,8 +384,18 @@ impl OneClickClient {
                 parse_quote_response(&value, parameters, self.quote_signer.as_ref())
                     .map(QuoteOutcome::Quoted)
             }
-            // 1Click answers 400 when it cannot quote the requested terms.
-            400 => Ok(QuoteOutcome::Unavailable),
+            // A gateway error page or malformed body is not a no-quote answer.
+            400 => {
+                let error = parse_json(&body)?;
+                if error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_none_or(|message| message.trim().is_empty())
+                {
+                    return Err(OneClickError::Malformed("quote error"));
+                }
+                Ok(QuoteOutcome::Unavailable)
+            }
             401 | 403 => Err(OneClickError::Unauthorized),
             other => Err(OneClickError::Status(other)),
         }
@@ -398,7 +412,9 @@ impl OneClickClient {
             .append_pair("depositAddress", deposit_address);
         let (status, body) = self.send(self.http.get(url)).await?;
         match status {
-            200 => parse_status_response(&parse_json(&body)?).map(StatusOutcome::Found),
+            200 => parse_status_response(&parse_json(&body)?)
+                .map(Box::new)
+                .map(StatusOutcome::Found),
             404 => Ok(StatusOutcome::UnknownDeposit),
             401 | 403 => Err(OneClickError::Unauthorized),
             other => Err(OneClickError::Status(other)),
@@ -430,7 +446,8 @@ impl OneClickClient {
 }
 
 fn parse_json(body: &[u8]) -> Result<Value, OneClickError> {
-    serde_json::from_slice(body).map_err(|_| OneClickError::Malformed("body is not JSON"))
+    crate::protocol::parse_json(body)
+        .map_err(|_| OneClickError::Malformed("invalid or ambiguous JSON"))
 }
 
 fn member<'a>(
@@ -458,22 +475,12 @@ fn parse_quote_response(
         .get("quoteRequest")
         .and_then(Value::as_object)
         .ok_or(OneClickError::Malformed("quoteRequest"))?;
-    let quote = response
-        .get("quote")
-        .and_then(Value::as_object)
-        .ok_or(OneClickError::Malformed("quote"))?;
-    if echo.get("dry") != Some(&Value::Bool(false)) {
-        return Err(OneClickError::Malformed("quote is not live"));
-    }
     for (key, expected) in [
         ("swapType", "EXACT_OUTPUT"),
         ("originAsset", sent.origin_asset),
-        ("depositType", "ORIGIN_CHAIN"),
         ("destinationAsset", sent.destination_asset),
         ("amount", sent.amount),
-        ("refundType", "ORIGIN_CHAIN"),
         ("recipient", sent.recipient),
-        ("recipientType", "DESTINATION_CHAIN"),
     ] {
         if echo.get(key).and_then(Value::as_str) != Some(expected) {
             return Err(OneClickError::Malformed("quote does not echo the request"));
@@ -488,29 +495,78 @@ fn parse_quote_response(
     {
         return Err(OneClickError::Malformed("quote does not echo the request"));
     }
-    if echo
-        .get("depositMode")
-        .is_some_and(|mode| mode.as_str() != Some("SIMPLE"))
+    if echo.get("referral").filter(|value| !value.is_null())
+        != sent.referral.map(Value::from).as_ref()
+        || echo.get("slippageTolerance").and_then(Value::as_u64)
+            != Some(u64::from(sent.slippage_tolerance_bps))
     {
         return Err(OneClickError::Malformed("quote does not echo the request"));
     }
-    if echo.get("slippageTolerance").and_then(Value::as_u64)
-        != Some(u64::from(sent.slippage_tolerance_bps))
-    {
-        return Err(OneClickError::Malformed("quote does not echo the request"));
-    }
-    let echoed_deadline = echo
-        .get("deadline")
-        .and_then(Value::as_str)
-        .and_then(|deadline| DateTime::parse_from_rfc3339(deadline).ok())
-        .ok_or(OneClickError::Malformed("quote does not echo the request"))?;
-    if echoed_deadline.timestamp() != sent.deadline.timestamp() {
+    let deadline = refund_deadline(echo)?;
+    if deadline.timestamp() != sent.deadline.timestamp() || deadline.timestamp_subsec_nanos() != 0 {
         return Err(OneClickError::Malformed("quote does not echo the request"));
     }
     if let Some(signer) = quote_signer
         && !quote_signature_is_valid(response, signer)
     {
         return Err(OneClickError::Signature);
+    }
+    live_quote(response, echo, deadline)
+}
+
+fn refund_deadline(request: &Map<String, Value>) -> Result<DateTime<Utc>, OneClickError> {
+    request
+        .get("deadline")
+        .and_then(Value::as_str)
+        .and_then(|deadline| DateTime::parse_from_rfc3339(deadline).ok())
+        .map(|deadline| deadline.to_utc())
+        .ok_or(OneClickError::Malformed("quote does not echo the request"))
+}
+
+/// Enforce the same route and exact-output guarantees on issuance and on
+/// the quote returned by status. In particular, the SDK signature does not
+/// bind `appFees`, `insured` or `depositMode`, and an alternative delivery method
+/// could send funds into Intents instead of the merchant's on-chain account.
+fn live_quote(
+    response: &Value,
+    request: &Map<String, Value>,
+    deadline: DateTime<Utc>,
+) -> Result<Quote, OneClickError> {
+    let quote = response
+        .get("quote")
+        .and_then(Value::as_object)
+        .ok_or(OneClickError::Malformed("quote"))?;
+    if request.get("dry") != Some(&Value::Bool(false)) {
+        return Err(OneClickError::Malformed("quote is not live"));
+    }
+    if request.get("depositType").and_then(Value::as_str) != Some("ORIGIN_CHAIN")
+        || request.get("refundType").and_then(Value::as_str) != Some("ORIGIN_CHAIN")
+        || request.get("recipientType").and_then(Value::as_str) != Some("DESTINATION_CHAIN")
+        || request
+            .get("depositMode")
+            .is_some_and(|mode| mode != "SIMPLE")
+        || request
+            .get("confidentiality")
+            .is_some_and(|mode| mode != "public")
+        || request
+            .get("insured")
+            .is_some_and(|value| value.as_bool() != Some(false))
+        || request
+            .get("appFees")
+            .is_some_and(|fees| !fees.as_array().is_some_and(Vec::is_empty))
+        || [
+            "customRecipientMsg",
+            "virtualChainRecipient",
+            "virtualChainRefundRecipient",
+        ]
+        .iter()
+        .any(|key| {
+            [request, quote]
+                .iter()
+                .any(|object| object.get(*key).is_some_and(|value| !value.is_null()))
+        })
+    {
+        return Err(OneClickError::Malformed("quote does not echo the request"));
     }
     // The SIMPLE deposit mode this client requests has no memo. A memo here
     // would be part of the instrument, and the EVM binding has none.
@@ -524,8 +580,27 @@ fn parse_quote_response(
     let amount_in = member(quote, "amountIn", "quote.amountIn")?;
     // The operation token binds this string and the client must transfer at
     // least this value, so only a canonical positive integer is served.
-    if super::request::positive_amount(amount_in).is_none() {
-        return Err(OneClickError::Malformed("quote.amountIn"));
+    let input = positive_amount(amount_in).ok_or(OneClickError::Malformed("quote.amountIn"))?;
+    let minimum = member(quote, "minAmountIn", "quote.minAmountIn")?;
+    if positive_amount(minimum).is_none_or(|minimum| minimum > input) {
+        return Err(OneClickError::Malformed("quote.minAmountIn"));
+    }
+    let output = member(request, "amount", "quoteRequest.amount")?;
+    if positive_amount(output).is_none()
+        || member(quote, "amountOut", "quote.amountOut")? != output
+        || member(quote, "minAmountOut", "quote.minAmountOut")? != output
+    {
+        return Err(OneClickError::Malformed("inconsistent exact output"));
+    }
+    // 1Click's address inactivity cutoff is distinct from the requested
+    // refund deadline. Never direct a payer to an address that expires first.
+    if quote.get("deadline").is_some_and(|value| {
+        value
+            .as_str()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .is_none_or(|cutoff| cutoff <= deadline)
+    }) {
+        return Err(OneClickError::Malformed("quote.deadline"));
     }
     Ok(Quote {
         deposit_address: deposit_address.to_owned(),
@@ -544,12 +619,20 @@ fn parse_status_response(response: &Value) -> Result<Delivery, OneClickError> {
         .ok_or(OneClickError::Malformed("status"))?;
     let quote_response = object
         .get("quoteResponse")
-        .and_then(Value::as_object)
+        .filter(|response| response.is_object())
         .ok_or(OneClickError::Malformed("quoteResponse"))?;
     let request = quote_response
         .get("quoteRequest")
         .and_then(Value::as_object)
         .ok_or(OneClickError::Malformed("quoteResponse.quoteRequest"))?;
+    // Signature verification happens at issuance. A held quote may predate
+    // a 1Click key rotation. The engine compares this instrument and amount
+    // against the verified operation token before interpreting the status.
+    let held = live_quote(quote_response, request, refund_deadline(request)?)?;
+    let refund_to = member(request, "refundTo", "quoteRequest.refundTo")?;
+    if !is_usable_evm_address(refund_to) {
+        return Err(OneClickError::Malformed("quoteRequest.refundTo"));
+    }
     let terms = DeliveryTerms {
         swap_type: member(request, "swapType", "quoteRequest.swapType")?.to_owned(),
         origin_asset: member(request, "originAsset", "quoteRequest.originAsset")?.to_owned(),
@@ -557,22 +640,38 @@ fn parse_status_response(response: &Value) -> Result<Delivery, OneClickError> {
             .to_owned(),
         amount: member(request, "amount", "quoteRequest.amount")?.to_owned(),
         recipient: member(request, "recipient", "quoteRequest.recipient")?.to_owned(),
-        refund_to: member(request, "refundTo", "quoteRequest.refundTo")?.to_owned(),
-        deposit_address: quote_response
-            .get("quote")
-            .and_then(|quote| quote.get("depositAddress"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        refund_to: refund_to.to_owned(),
+        deposit_address: held.deposit_address,
+        amount_in: held.amount_in,
     };
-    let destination_transaction = object
+    let details = object
         .get("swapDetails")
-        .and_then(|details| details.get("destinationChainTxHashes"))
+        .and_then(Value::as_object)
+        .ok_or(OneClickError::Malformed("swapDetails"))?;
+    if state == DeliveryState::Success
+        && details
+            .get("amountOut")
+            .is_some_and(|amount| amount.as_str() != Some(terms.amount.as_str()))
+    {
+        return Err(OneClickError::Malformed("swapDetails.amountOut"));
+    }
+    let hashes = details
+        .get("destinationChainTxHashes")
         .and_then(Value::as_array)
-        .and_then(|hashes| hashes.first())
-        .and_then(|entry| entry.get("hash"))
-        .and_then(Value::as_str)
-        .filter(|hash| is_transaction_reference(hash))
-        .map(ToOwned::to_owned);
+        .ok_or(OneClickError::Malformed(
+            "swapDetails.destinationChainTxHashes",
+        ))?;
+    let destination_transaction = hashes
+        .first()
+        .map(|entry| {
+            entry
+                .get("hash")
+                .and_then(Value::as_str)
+                .filter(|hash| is_transaction_reference(hash))
+                .map(ToOwned::to_owned)
+                .ok_or(OneClickError::Malformed("destination transaction"))
+        })
+        .transpose()?;
     Ok(Delivery {
         state,
         terms,
@@ -581,7 +680,7 @@ fn parse_status_response(response: &Value) -> Result<Delivery, OneClickError> {
 }
 
 /// A transaction hash as any supported network prints one: bounded and
-/// alphanumeric. Anything else is dropped rather than echoed into a receipt.
+/// alphanumeric. Anything else is refused rather than echoed into a receipt.
 fn is_transaction_reference(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -931,6 +1030,7 @@ mod tests {
             ("/quoteRequest/depositType", json!("INTENTS")),
             ("/quoteRequest/depositMode", json!("MEMO")),
             ("/quoteRequest/slippageTolerance", json!(51)),
+            ("/quoteRequest/deadline", json!("2026-09-23T10:10:00.001Z")),
             ("/quoteRequest/deadline", json!("2026-09-23T10:10:01.000Z")),
             ("/quoteRequest/deadline", json!("soon")),
         ] {
@@ -947,6 +1047,49 @@ mod tests {
                 "{pointer}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn both_rounds_require_the_same_unambiguous_live_exact_output_route() -> TestResult {
+        let sent = parameters(deadline()?);
+        for (section, key, value) in [
+            ("quoteRequest", "dry", json!(true)),
+            ("quoteRequest", "depositType", json!("INTENTS")),
+            ("quoteRequest", "recipientType", json!("INTENTS")),
+            ("quoteRequest", "refundType", json!("INTENTS")),
+            ("quoteRequest", "depositMode", json!("MEMO")),
+            ("quoteRequest", "insured", json!(true)),
+            ("quoteRequest", "confidentiality", json!("basic")),
+            ("quoteRequest", "appFees", json!([{ "fee": 10 }])),
+            ("quoteRequest", "virtualChainRecipient", json!(DEPOSIT)),
+            ("quoteRequest", "customRecipientMsg", json!("withdraw")),
+            ("quote", "customRecipientMsg", json!("withdraw")),
+            ("quote", "depositMemo", json!("12345")),
+            ("quote", "depositAddress", Value::Null),
+            ("quote", "amountIn", Value::Null),
+            ("quote", "minAmountIn", json!("1005001")),
+            ("quote", "amountOut", json!("999999")),
+            ("quote", "minAmountOut", json!("999999")),
+            ("quote", "deadline", json!("2026-09-23T10:09:59Z")),
+        ] {
+            let mut status = status_response("SUCCESS");
+            let held = &mut status["quoteResponse"];
+            held[section][key] = value;
+            assert!(
+                parse_quote_response(held, &sent, None).is_err(),
+                "{section}.{key}"
+            );
+            assert!(parse_status_response(&status).is_err(), "{section}.{key}");
+        }
+        let mut response = quote_response();
+        response["quoteRequest"]["referral"] = json!("fastnear");
+        assert!(parse_quote_response(&response, &sent, None).is_err());
+        let referred = QuoteParameters {
+            referral: Some("fastnear"),
+            ..sent
+        };
+        assert!(parse_quote_response(&response, &referred, None).is_ok());
         Ok(())
     }
 
@@ -1026,7 +1169,8 @@ mod tests {
                 amount: "1000000".to_owned(),
                 recipient: "merchant.near".to_owned(),
                 refund_to: REFUND_TO.to_owned(),
-                deposit_address: Some(DEPOSIT.to_owned()),
+                deposit_address: DEPOSIT.to_owned(),
+                amount_in: "1005000".to_owned(),
             }
         );
         assert_eq!(
@@ -1037,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_malformed_statuses_fail_closed() -> TestResult {
+    fn unknown_or_malformed_statuses_fail_closed() {
         for status in ["", "success", "EXPIRED", "SUCCESS "] {
             assert_eq!(
                 parse_status_response(&status_response(status)),
@@ -1060,15 +1204,45 @@ mod tests {
         let mut odd_hash = status_response("SUCCESS");
         odd_hash["swapDetails"]["destinationChainTxHashes"][0]["hash"] =
             json!("<script>alert(1)</script>");
-        assert_eq!(
-            parse_status_response(&odd_hash)?.destination_transaction,
-            None
-        );
+        assert!(parse_status_response(&odd_hash).is_err());
         let mut no_details = status_response("SUCCESS");
         no_details["swapDetails"] = json!({});
+        assert!(parse_status_response(&no_details).is_err());
+        let mut no_quote_body = status_response("SUCCESS");
+        no_quote_body["quoteResponse"]["quote"] = Value::Null;
+        assert!(parse_status_response(&no_quote_body).is_err());
+        let mut invalid_refund = status_response("REFUNDED");
+        invalid_refund["quoteResponse"]["quoteRequest"]["refundTo"] = json!("not an address");
+        assert!(parse_status_response(&invalid_refund).is_err());
+        assert!(parse_json(br#"{"status":"FAILED","status":"SUCCESS"}"#).is_err());
+    }
+
+    #[test]
+    fn successful_delivery_cannot_contradict_the_exact_amount() -> TestResult {
+        let mut response = status_response("SUCCESS");
+        for amount in [
+            json!("999999"),
+            json!("1000001"),
+            json!(1_000_000),
+            Value::Null,
+        ] {
+            response["swapDetails"]["amountOut"] = amount;
+            assert_eq!(
+                parse_status_response(&response),
+                Err(OneClickError::Malformed("swapDetails.amountOut"))
+            );
+        }
+        response["swapDetails"]["amountOut"] = json!("1000000");
+        response["swapDetails"]["destinationChainTxHashes"] = json!([]);
         assert_eq!(
-            parse_status_response(&no_details)?.destination_transaction,
+            parse_status_response(&response)?.destination_transaction,
             None
+        );
+        response["status"] = json!("PROCESSING");
+        response["swapDetails"]["amountOut"] = json!("0");
+        assert_eq!(
+            parse_status_response(&response)?.state,
+            DeliveryState::Processing
         );
         Ok(())
     }
@@ -1213,6 +1387,13 @@ mod tests {
             }
             assert_eq!(client.quote(&sent).await, expected, "{status}");
         }
+        if let Ok(mut quote) = mock.quote.lock() {
+            *quote = Some((StatusCode::BAD_REQUEST, json!({})));
+        }
+        assert_eq!(
+            client.quote(&sent).await,
+            Err(OneClickError::Malformed("quote error"))
+        );
         // A success status with a body for another swap is not a quote.
         let mut other = quote_response();
         other["quoteRequest"]["recipient"] = json!("attacker.near");
@@ -1224,7 +1405,7 @@ mod tests {
             Err(OneClickError::Malformed("quote does not echo the request"))
         );
         // One request per call: a failed quote is never retried here.
-        assert_eq!(mock.seen().len(), 6);
+        assert_eq!(mock.seen().len(), 7);
         Ok(())
     }
 

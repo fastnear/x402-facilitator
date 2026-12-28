@@ -576,9 +576,24 @@ impl PgStore {
     ) -> Result<bool, StoreError> {
         self.ping().await?;
         Ok(self.schema_compatible().await?
+            && (!near_intents_enabled || self.near_intents_storage_ready().await?)
             && self
                 .active_clients_have_payee_policy(network, asset, near_intents_enabled)
                 .await?)
+    }
+
+    // Issuing quotes without the ability to claim deposits would strand
+    // paying clients. Check each privilege separately, without a test write.
+    async fn near_intents_storage_ready(&self) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT current_setting('transaction_read_only') = 'off' AND COALESCE( \
+                has_table_privilege(to_regclass('near_intents_destinations'), 'SELECT') \
+                AND has_table_privilege(to_regclass('near_intents_consumptions'), 'SELECT') \
+                AND has_table_privilege(to_regclass('near_intents_consumptions'), 'INSERT'), \
+                false)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn lookup_api_key(
@@ -1648,50 +1663,26 @@ impl PgStore {
             return Ok(intents::ClaimOutcome::Claimed);
         }
 
-        // Nothing was inserted. An existing key answers first: a redeemed
-        // instrument is a duplicate whatever has expired since, and the same
-        // client repeating the same identified request gets its receipt back.
-        if let Some(existing) = sqlx::query(
-            "SELECT api_client_id, payment_identifier, request_fingerprint, response_bytes \
-             FROM near_intents_consumptions WHERE consumption_key = $1",
-        )
-        .bind(claim.consumption_key)
-        .fetch_optional(&self.pool)
-        .await?
+        // A concurrent claim may have committed after the engine's lookup.
+        // Use the same identifier precedence as that lookup, even when the
+        // other request redeemed this very instrument.
+        if let Some(identifier) = claim.payment_identifier
+            && let Some(stored) = self.near_intents_receipt(claim.client, identifier).await?
         {
-            let owner: Uuid = existing.try_get("api_client_id")?;
-            let identifier: Option<String> = existing.try_get("payment_identifier")?;
-            let fingerprint = fixed_hash(
-                existing.try_get("request_fingerprint")?,
-                "request_fingerprint",
-            )?;
-            let same_request = owner == claim.client
-                && claim.payment_identifier.is_some()
-                && identifier.as_deref() == claim.payment_identifier
-                && fingerprint == *claim.fingerprint;
-            return if same_request {
-                Ok(intents::ClaimOutcome::Replay(
-                    existing.try_get("response_bytes")?,
-                ))
+            return if stored.fingerprint == *claim.fingerprint {
+                Ok(intents::ClaimOutcome::Replay(stored.response))
             } else {
-                Ok(intents::ClaimOutcome::Duplicate)
+                Ok(intents::ClaimOutcome::IdentifierConflict)
             };
         }
-        if let Some(identifier) = claim.payment_identifier {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM near_intents_consumptions \
-                    WHERE api_client_id = $1 AND payment_identifier = $2 \
-                 )",
-            )
-            .bind(claim.client)
-            .bind(identifier)
-            .fetch_one(&self.pool)
-            .await?;
-            if taken {
-                // The identifier names another instrument's settlement.
-                return Ok(intents::ClaimOutcome::IdentifierConflict);
-            }
+        let redeemed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM near_intents_consumptions WHERE consumption_key = $1)",
+        )
+        .bind(claim.consumption_key)
+        .fetch_one(&self.pool)
+        .await?;
+        if redeemed {
+            return Ok(intents::ClaimOutcome::Duplicate);
         }
         let within_window: bool = attempt.try_get("within_window")?;
         if within_window {
@@ -2151,6 +2142,11 @@ impl intents::Ledger for PgStore {
         client: Uuid,
         route: &intents::DestinationRoute<'_>,
     ) -> Result<bool, intents::LedgerUnavailable> {
+        // /readyz is advisory and may not have run since a change of grants.
+        // Never allocate a deposit address while claims are unavailable.
+        if !self.near_intents_storage_ready().await.unwrap_or(false) {
+            return Err(ledger_unavailable("storage_privileges"));
+        }
         self.near_intents_destination_allowed(client, route)
             .await
             .map_err(|_| ledger_unavailable("destination_policy"))

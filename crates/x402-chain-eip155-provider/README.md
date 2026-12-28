@@ -20,6 +20,14 @@ The ERC-3009 authorization nonce is the chain-enforced single-use anchor.
 Broadcast is never assumed terminal; reconciliation evaluates the stored
 transaction identity against the configured confirmation depth.
 
+For client-submitted `transaction-proof` payments, `observe_transfer` reads
+both endpoints and checks each log against its transaction and block. One
+USDC `Transfer` must credit the requested address for at least the required
+amount. A transaction visible before its receipt is pending. A matching log
+must persist across the head read at the configured depth. The log sender
+identifies the debited account and does not authenticate the presenter.
+The caller handles instrument authentication, delivery and single use.
+
 ## Public API
 
 The crate exposes typed preparation, provider, and settlement modules plus the

@@ -69,7 +69,7 @@ time with its own unquoted entry as `paymentRequirements`.
 
 | Evidence | Answer |
 | --- | --- |
-| Transfer included, not at depth | `200`, `settlement_pending` |
+| Transaction known before receipt, or transfer below confirmation depth | `200`, `settlement_pending` |
 | Delivery `KNOWN_DEPOSIT_TX`, `PENDING_DEPOSIT`, `PROCESSING`, `INCOMPLETE_DEPOSIT` | `200`, `settlement_pending` with `extra.status` |
 | Delivery `REFUNDED`, `FAILED`, `KYT_BLOCKED` | `200`, `invalid_exact_near_intents_payment_failed` with `extra.status` and `extra.refundTo` |
 | Delivery `SUCCESS` and the claim is new | `200`, `success: true`, `transaction` = the client's transaction, `amount` = the quoted amount, `extra.destinationNetwork`, `extra.destinationTxHash` when reported, `extra.destinationAmount` |
@@ -170,7 +170,10 @@ upstream specification and from official interoperability fixtures.
 13. **Lost responses need a payment identifier.** Upstream gives no other
     recovery for a lost `success: true`. Resource servers should send the
     `payment-identifier` extension with every transfer payload of this
-    method.
+    method. The same success receipt can reach the server more than once,
+    including on concurrent retries. Persist a delivery record keyed by
+    operation before executing a paid action. Return the stored result on
+    retries and make external side effects idempotent under that same key.
 14. **No automatic pruning.** Consumption rows are kept. `retain_until`
     records the earliest moment a row may be removed (credential expiry plus
     skew); removing rows is a manual, reviewed operation.

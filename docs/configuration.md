@@ -202,7 +202,7 @@ only, and 1Click has no testnet.
 | `token_grace_seconds` | `86400` | How long an operation token stays redeemable after the refund deadline; 86400 to 2592000 |
 | `quotes_per_minute` | `10` | Live quotes one API client may mint per minute; positive. Each quote allocates a deposit address |
 | `request_timeout_seconds` | `10` | Timeout of one 1Click request; 1 to 30, and twice the value must be below `request_limits.settle_timeout_seconds` |
-| `referral` | absent | Optional 1Click referral tag: 1 to 64 characters of `[A-Za-z0-9_.-]` |
+| `referral` | absent | Optional 1Click referral tag of up to 57 lowercase letters or digits with single `-`, `_` or `.` separators |
 
 The method uses the instance's existing values where they apply: `network`
 and `asset` are the origin, `eip155.required_confirmations` is the depth the

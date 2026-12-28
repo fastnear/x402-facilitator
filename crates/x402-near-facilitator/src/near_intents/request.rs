@@ -17,10 +17,10 @@
 //! Values stay in the engine's neutral string and integer forms; the chain
 //! provider converts them when it reads the network.
 
+use std::fmt;
+
 use serde_json::{Map, Value};
 use x402_chain_eip155_provider::transfer_proof::checksum_is_consistent;
-
-use crate::config::is_evm_address;
 
 /// `extra.assetTransferMethod` of the client-submitted proof family.
 pub const TRANSFER_METHOD: &str = "transaction-proof";
@@ -115,7 +115,7 @@ pub struct QuoteRound<'a> {
 }
 
 /// A transfer payload: redeem a quoted deposit.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TransferRound<'a> {
     pub terms: Terms<'a>,
     /// `accepted.payTo` in canonical encoding: the deposit address.
@@ -132,6 +132,14 @@ pub struct TransferRound<'a> {
     pub transaction_id: &'a str,
     /// `transactionId` in canonical encoding.
     pub transaction: String,
+}
+
+impl fmt::Debug for TransferRound<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TransferRound")
+            .finish_non_exhaustive()
+    }
 }
 
 impl TransferRound<'_> {
@@ -186,6 +194,13 @@ impl<'a> Entry<'a> {
         self.extra(key).and_then(Value::as_str)
     }
 
+    fn is_unquoted(&self) -> bool {
+        self.pay_to == UNRESOLVED_PAY_TO
+            && self.extra("operationToken").is_none()
+            && self.extra("refundDeadline").is_none()
+            && self.extra("depositMemo").is_none()
+    }
+
     /// The resolved binding mode: `signature` when omitted, `None` when the
     /// member is present but not a string.
     fn binding_mode(&self) -> Option<&'a str> {
@@ -217,6 +232,12 @@ fn is_transaction_hash(value: &str) -> bool {
     value
         .strip_prefix("0x")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Base USDC cannot be sent or refunded to the zero address. A mixed-case
+/// destination must also pass EIP-55 before it is used for either purpose.
+pub(crate) fn is_usable_evm_address(address: &str) -> bool {
+    address != "0x0000000000000000000000000000000000000000" && checksum_is_consistent(address)
 }
 
 /// A canonical positive atomic amount: decimal digits without a leading zero,
@@ -346,7 +367,9 @@ fn shared_structure<'a>(
     if requirements.scheme != "exact" || accepted.scheme != "exact" {
         return Err(Fault::Scheme);
     }
-    if accepted.extra_text("assetTransferMethod") != Some(TRANSFER_METHOD) {
+    if requirements.extra_text("assetTransferMethod") != Some(TRANSFER_METHOD)
+        || accepted.extra_text("assetTransferMethod") != Some(TRANSFER_METHOD)
+    {
         return Err(Fault::TransferMethod);
     }
     if requirements.extra_text("paymentFlow") != Some(PAYMENT_FLOW)
@@ -467,32 +490,50 @@ pub fn parse(value: &Value) -> Result<Round<'_>, Rejection> {
 
     // The rest of `paymentRequirements` is the resource server's own entry. A
     // fault in it is the server's, whichever payload the client sent.
-    if requirements.pay_to != UNRESOLVED_PAY_TO {
+    if !requirements.is_unquoted() {
         return Err(Rejection::new(
             reason::INVALID_PAYMENT_REQUIREMENTS,
             "paymentRequirements must be the unquoted entry, with payTo x402:unresolved",
         ));
     }
-    if requirements.extra("internalNativeTransfers") == Some(&Value::Bool(true)) {
+    if !matches!(
+        requirements.extra("internalNativeTransfers"),
+        None | Some(Value::Bool(false))
+    ) {
         return Err(Rejection::new(
             reason::INVALID_PAYMENT_REQUIREMENTS,
             "internal native transfers are not supported",
         ));
     }
-    let destination = destination(&requirements).ok_or(Rejection::new(
+    let server_destination = destination(&requirements).ok_or(Rejection::new(
         reason::INVALID_PAYMENT_REQUIREMENTS,
         "extra.destination must carry exactly network, asset, a positive amount and recipient",
     ))?;
+    // The echo must have the defined shape, but only the server's object
+    // supplies the terms for the quote, policy and credential checks.
+    if destination(&accepted).is_none() {
+        return Err(if is_quote {
+            QUOTE_REJECTION
+        } else {
+            Rejection::new(
+                reason::REQUIREMENTS_MISMATCH,
+                "accepted must carry a well-formed extra.destination",
+            )
+        });
+    }
     let terms = Terms {
         network: requirements.network,
         asset: requirements.asset.to_ascii_lowercase(),
-        destination,
+        destination: server_destination,
         request_hash,
         resource,
         max_timeout_seconds: requirements.max_timeout_seconds,
     };
 
     if is_quote {
+        if !accepted.is_unquoted() {
+            return Err(QUOTE_REJECTION);
+        }
         return quote_round(terms, payload).ok_or(QUOTE_REJECTION);
     }
     transfer_round(terms, &accepted, payload)
@@ -511,7 +552,7 @@ fn quote_round<'a>(terms: Terms<'a>, payload: &'a Map<String, Value>) -> Option<
     let refund_to = payload
         .get("refundTo")
         .and_then(Value::as_str)
-        .filter(|address| is_evm_address(address) && checksum_is_consistent(address))?;
+        .filter(|address| is_usable_evm_address(address))?;
     let slippage_tolerance = match payload.get("slippageTolerance") {
         None => None,
         // Basis points are whole numbers; a fractional or negative value is
@@ -547,10 +588,22 @@ fn transfer_round<'a>(
         .filter(|id| is_transaction_hash(id))
         .ok_or(PAYLOAD)?;
 
+    // The quoted entry carries a deposit cutoff. It is not the redemption
+    // deadline: presentation remains possible through the token's expiry.
+    if accepted
+        .extra_text("refundDeadline")
+        .is_none_or(|deadline| chrono::DateTime::parse_from_rfc3339(deadline).is_err())
+    {
+        return Err(Rejection::new(
+            reason::REQUIREMENTS_MISMATCH,
+            "the quoted entry must carry a valid refundDeadline",
+        ));
+    }
+
     // What follows is the instrument and its credential. A value that cannot
     // be one this facilitator quoted fails the credential check, before any
     // read of the network.
-    if accepted.extra("depositMemo").is_some() || !is_evm_address(accepted.pay_to) {
+    if accepted.extra("depositMemo").is_some() || !is_usable_evm_address(accepted.pay_to) {
         return Err(CREDENTIAL);
     }
     let minimum_value = positive_amount(accepted.amount).ok_or(CREDENTIAL)?;
@@ -729,6 +782,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_echoed_destination_is_a_required_closed_object() {
+        let path = "/paymentPayload/accepted/extra/destination";
+        for (request, expected) in [
+            (quote_request(), reason::QUOTE_REQUEST),
+            (transfer_request("example"), reason::REQUIREMENTS_MISMATCH),
+        ] {
+            assert_eq!(reason_of(&unset(request.clone(), path)), Some(expected));
+            let extended = set(request, &format!("{path}/memo"), json!("ignored"));
+            assert_eq!(reason_of(&extended), Some(expected));
+        }
+    }
+
+    #[test]
     fn every_quote_structure_fault_is_the_quote_request_code() {
         let accepted = "/paymentPayload/accepted";
         let requirements = "/paymentRequirements";
@@ -841,6 +907,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unquoted_entries_cannot_carry_a_resolved_instrument() {
+        for (field, value) in [
+            ("payTo", json!(DEPOSIT)),
+            ("extra/operationToken", json!("stale")),
+            ("extra/depositMemo", json!("")),
+            ("extra/refundDeadline", json!("2026-09-23T10:10:00Z")),
+        ] {
+            let accepted = set(
+                quote_request(),
+                &format!("/paymentPayload/accepted/{field}"),
+                value.clone(),
+            );
+            assert_eq!(reason_of(&accepted), Some(reason::QUOTE_REQUEST));
+            for request in [quote_request(), transfer_request("example")] {
+                let server = set(
+                    request,
+                    &format!("/paymentRequirements/{field}"),
+                    value.clone(),
+                );
+                assert_eq!(
+                    reason_of(&server),
+                    Some(reason::INVALID_PAYMENT_REQUIREMENTS)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_usdc_deposit_and_refund_addresses_are_rejected() {
+        for address in [
+            "0x0000000000000000000000000000000000000000",
+            "0x2527d02599Ba641c19Fea793Cd0f9A6e8457c317",
+        ] {
+            let quote = set(
+                quote_request(),
+                "/paymentPayload/payload/refundTo",
+                json!(address),
+            );
+            assert_eq!(reason_of(&quote), Some(reason::QUOTE_REQUEST));
+            let transfer = set(
+                transfer_request("example"),
+                "/paymentPayload/accepted/payTo",
+                json!(address),
+            );
+            assert_eq!(reason_of(&transfer), Some(reason::CREDENTIAL));
+        }
+    }
+
+    #[test]
+    fn quoted_entries_need_a_deposit_cutoff() {
+        let path = "/paymentPayload/accepted/extra/refundDeadline";
+        for request in [
+            unset(transfer_request("example"), path),
+            set(transfer_request("example"), path, json!("invalid")),
+            set(transfer_request("example"), path, json!(42)),
+        ] {
+            assert_eq!(reason_of(&request), Some(reason::REQUIREMENTS_MISMATCH));
+        }
+    }
+
+    #[test]
+    fn debug_output_never_includes_the_bearer_credential() -> Result<(), &'static str> {
+        let marker = "private-credential-placeholder";
+        let request = transfer_request(marker);
+        let round = parse(&request).map_err(|rejection| rejection.reason)?;
+        assert!(!format!("{round:?}").contains(marker));
+        Ok(())
+    }
+
+    #[test]
     fn the_server_entry_must_be_the_unquoted_one_with_usable_terms() {
         let requirements = "/paymentRequirements";
         for request in [
@@ -891,6 +1027,11 @@ pub(crate) mod tests {
                 quote_request(),
                 &format!("{requirements}/extra/internalNativeTransfers"),
                 json!(true),
+            ),
+            set(
+                quote_request(),
+                &format!("{requirements}/extra/internalNativeTransfers"),
+                json!("false"),
             ),
         ] {
             assert_eq!(

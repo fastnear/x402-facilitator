@@ -43,7 +43,7 @@ use crate::settle::{
 };
 use crate::transfer_proof::{
     ProofObservation, TransferProofQuery, TransferProofStatus, classify_matched_transfer,
-    merge_proofs, parse_proof_receipt, settled_without_depth,
+    merge_proofs, parse_proof_receipt, settled_without_depth, unreceipted_transaction,
 };
 
 const BASE_GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
@@ -862,6 +862,14 @@ fn classify_reconciliation(
     }
 }
 
+// The integer parsers accept a leading plus sign. JSON-RPC quantities never
+// do, including receipt status and the block number used to compute depth.
+pub(crate) fn canonical_quantity_digits(digits: &str) -> bool {
+    !digits.is_empty()
+        && (digits.len() == 1 || !digits.starts_with('0'))
+        && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_hex_quantity(value: &serde_json::Value) -> Result<u128, EvmRpcError> {
     let raw = value
         .as_str()
@@ -869,7 +877,7 @@ fn parse_hex_quantity(value: &serde_json::Value) -> Result<u128, EvmRpcError> {
     let digits = raw
         .strip_prefix("0x")
         .ok_or(EvmRpcError::InvalidReceipt("quantity prefix"))?;
-    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+    if !canonical_quantity_digits(digits) {
         return Err(EvmRpcError::InvalidReceipt("non-canonical quantity"));
     }
     u128::from_str_radix(digits, 16).map_err(|_| EvmRpcError::FeeOverflow)
@@ -958,7 +966,7 @@ fn parse_transaction_quantity(value: &serde_json::Value) -> Result<u128, EvmRpcE
     let digits = raw
         .strip_prefix("0x")
         .ok_or(EvmRpcError::InvalidTransaction("quantity prefix"))?;
-    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+    if !canonical_quantity_digits(digits) {
         return Err(EvmRpcError::InvalidTransaction("non-canonical quantity"));
     }
     u128::from_str_radix(digits, 16)
@@ -1767,11 +1775,13 @@ impl EvmChainProvider {
         query: &TransferProofQuery,
     ) -> Result<TransferProofStatus, EvmRpcError> {
         let first = self.merged_proof(query).await?;
+        // This also verifies both readers' chain IDs. Even a negative
+        // receipt answer must be about the configured origin network.
+        let head_block = self.safe_block_number().await?;
         let matched = match settled_without_depth(first) {
             Ok(status) => return Ok(status),
             Err(matched) => matched,
         };
-        let head_block = self.safe_block_number().await?;
         let rechecked = self.merged_proof(query).await?;
         classify_matched_transfer(matched, rechecked, head_block, self.required_confirmations)
     }
@@ -1783,11 +1793,11 @@ impl EvmChainProvider {
         let (primary, backup) = tokio::join!(
             retry_transient(
                 || self.proof_receipt_once(&self.primary_reader, query),
-                |_| true,
+                |error| matches!(error, EvmRpcError::Rpc),
             ),
             retry_transient(
                 || self.proof_receipt_once(&self.backup_reader, query),
-                |_| true,
+                |error| matches!(error, EvmRpcError::Rpc),
             ),
         );
         merge_proofs(primary?, backup?)
@@ -1806,7 +1816,19 @@ impl EvmChainProvider {
             )
             .await
             .map_err(|_| EvmRpcError::Rpc)?;
-        parse_proof_receipt(query, self.asset, value)
+        let receipt = parse_proof_receipt(query, self.asset, value)?;
+        if receipt != ProofObservation::Absent {
+            return Ok(receipt);
+        }
+        let transaction = provider
+            .client()
+            .request::<_, Option<serde_json::Value>>(
+                "eth_getTransactionByHash",
+                (query.transaction,),
+            )
+            .await
+            .map_err(|_| EvmRpcError::Rpc)?;
+        unreceipted_transaction(query.transaction, self.chain_id, transaction.as_ref())
     }
 
     async fn receipt_once(
@@ -2459,6 +2481,21 @@ mod tests {
             Err(EvmPrepareError::InvalidFeeEstimate)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn rpc_quantities_do_not_accept_signed_or_padded_hex() {
+        for raw in ["0x+1", "0x-1", "0x01", "0x", "1"] {
+            let value = serde_json::json!(raw);
+            assert!(matches!(
+                parse_hex_quantity(&value),
+                Err(EvmRpcError::InvalidReceipt(_))
+            ));
+            assert!(matches!(
+                parse_transaction_quantity(&value),
+                Err(EvmRpcError::InvalidTransaction(_))
+            ));
+        }
     }
 
     #[test]

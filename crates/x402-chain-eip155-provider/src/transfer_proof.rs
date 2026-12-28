@@ -19,8 +19,11 @@
 //! the facilitator owes no gas for it.
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
+use serde_json::Value;
 
-use crate::provider::EvmRpcError;
+use crate::provider::{EvmRpcError, canonical_quantity_digits};
+
+type RpcObject = serde_json::Map<String, Value>;
 
 /// `keccak256("Transfer(address,address,uint256)")`.
 const TRANSFER_TOPIC: B256 =
@@ -100,10 +103,10 @@ pub struct ConfirmedTransfer {
 /// The facilitator's answer about one presented transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferProofStatus {
-    /// Neither reader has a receipt for the hash.
+    /// Neither reader recognizes the transaction or has a receipt.
     NotFound,
-    /// Included according to at least one reader, but the readers do not yet
-    /// agree on it at the required depth. Nothing may be concluded yet.
+    /// Known to at least one reader, but the readers do not yet agree on
+    /// inclusion at the required depth. Nothing may be concluded yet.
     Pending,
     /// Both readers report receipt `status` 0.
     Reverted,
@@ -121,7 +124,11 @@ pub(crate) enum TransferMatch {
     Reverted,
     NoMatchingTransfer,
     InsufficientValue,
-    Matched { payer: Address, value: U256 },
+    Matched {
+        payer: Address,
+        value: U256,
+        log_index: u64,
+    },
 }
 
 /// The receipt facts two readers must agree on.
@@ -135,8 +142,10 @@ pub(crate) struct ProofReceipt {
 /// One reader's view of the presented transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProofObservation {
-    /// No receipt, or a receipt that names no block yet.
+    /// No receipt.
     Absent,
+    /// The reader recognizes the transaction but has no mined receipt yet.
+    Pending,
     Included(ProofReceipt),
 }
 
@@ -144,20 +153,53 @@ pub(crate) enum ProofObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MergedProof {
     NotFound,
-    /// Exactly one reader has the receipt: wait rather than trust one view.
+    /// A blockless receipt or only one reader reports inclusion.
     Pending,
     Included(ProofReceipt),
 }
 
-fn parse_quantity(value: &serde_json::Value, field: &'static str) -> Result<u64, EvmRpcError> {
+fn parse_quantity(value: &Value, field: &'static str) -> Result<u64, EvmRpcError> {
     let digits = value
         .as_str()
         .and_then(|raw| raw.strip_prefix("0x"))
         .ok_or(EvmRpcError::InvalidReceipt(field))?;
-    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+    if !canonical_quantity_digits(digits) {
         return Err(EvmRpcError::InvalidReceipt(field));
     }
     u64::from_str_radix(digits, 16).map_err(|_| EvmRpcError::InvalidReceipt(field))
+}
+
+fn parse_data<T: std::str::FromStr>(
+    value: Option<&Value>,
+    field: &'static str,
+) -> Result<T, EvmRpcError> {
+    value
+        .and_then(Value::as_str)
+        .filter(|raw| raw.starts_with("0x") && raw.len().is_multiple_of(2))
+        .and_then(|raw| raw.parse().ok())
+        .ok_or(EvmRpcError::InvalidReceipt(field))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ReceiptIdentity {
+    transaction: B256,
+    block_number: u64,
+    block_hash: B256,
+}
+
+impl ReceiptIdentity {
+    fn parse(object: &RpcObject) -> Result<Self, EvmRpcError> {
+        Ok(Self {
+            transaction: parse_data(object.get("transactionHash"), "transactionHash")?,
+            block_number: parse_quantity(
+                object
+                    .get("blockNumber")
+                    .ok_or(EvmRpcError::InvalidReceipt("blockNumber"))?,
+                "blockNumber",
+            )?,
+            block_hash: parse_data(object.get("blockHash"), "blockHash")?,
+        })
+    }
 }
 
 /// The address an indexed `address` topic encodes, or `None` when the upper
@@ -174,55 +216,63 @@ struct TransferLog {
     from: Address,
     to: Address,
     value: U256,
+    log_index: u64,
 }
 
 /// Parse one receipt log strictly, returning the ERC-20 transfer it encodes
 /// when it is one emitted by `asset`. Any other well-formed log is `None`.
-fn parse_log(asset: Address, log: &serde_json::Value) -> Result<Option<TransferLog>, EvmRpcError> {
+fn parse_log(
+    asset: Address,
+    receipt: ReceiptIdentity,
+    log: &Value,
+) -> Result<Option<TransferLog>, EvmRpcError> {
     let object = log
         .as_object()
         .ok_or(EvmRpcError::InvalidReceipt("log object"))?;
+    // A stale log from a different transaction or fork cannot be evidence
+    // for this receipt, even if both readers agree on the enclosing block.
+    if ReceiptIdentity::parse(object)? != receipt {
+        return Err(EvmRpcError::InvalidReceipt("log identity mismatch"));
+    }
     match object.get("removed") {
-        None | Some(serde_json::Value::Bool(false)) => {}
+        None | Some(Value::Bool(false)) => {}
         // A canonical receipt never lists a log removed by a reorganization.
         Some(_) => return Err(EvmRpcError::InvalidReceipt("removed log")),
     }
-    let emitter = object
-        .get("address")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.parse::<Address>().ok())
-        .ok_or(EvmRpcError::InvalidReceipt("log address"))?;
+    let emitter: Address = parse_data(object.get("address"), "log address")?;
     let topics = object
         .get("topics")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
+        .filter(|topics| topics.len() <= 4)
         .ok_or(EvmRpcError::InvalidReceipt("log topics"))?
         .iter()
-        .map(|topic| topic.as_str().and_then(|raw| raw.parse::<B256>().ok()))
-        .collect::<Option<Vec<B256>>>()
-        .ok_or(EvmRpcError::InvalidReceipt("log topics"))?;
-    let data = object
-        .get("data")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.parse::<Bytes>().ok())
-        .ok_or(EvmRpcError::InvalidReceipt("log data"))?;
-    if emitter != asset {
+        .map(|topic| parse_data(Some(topic), "log topics"))
+        .collect::<Result<Vec<B256>, _>>()?;
+    let data: Bytes = parse_data(object.get("data"), "log data")?;
+    if emitter != asset || topics.first() != Some(&TRANSFER_TOPIC) {
         return Ok(None);
     }
-    // ERC-20 `Transfer` indexes both parties and carries the value as its only
-    // data word. Any other shape from the token is a different event.
-    let [signature, from, to] = topics.as_slice() else {
-        return Ok(None);
+    // The configured ERC-20's Transfer event has one fixed ABI. A corrupted
+    // match cannot establish that the payer sent nothing.
+    let [_, from, to] = topics.as_slice() else {
+        return Err(EvmRpcError::InvalidReceipt("Transfer topics"));
     };
-    if *signature != TRANSFER_TOPIC || data.len() != 32 {
-        return Ok(None);
+    if data.len() != 32 {
+        return Err(EvmRpcError::InvalidReceipt("Transfer data"));
     }
     let (Some(from), Some(to)) = (topic_address(from), topic_address(to)) else {
-        return Ok(None);
+        return Err(EvmRpcError::InvalidReceipt("Transfer address padding"));
     };
     Ok(Some(TransferLog {
         from,
         to,
         value: U256::from_be_slice(&data),
+        log_index: parse_quantity(
+            object
+                .get("logIndex")
+                .ok_or(EvmRpcError::InvalidReceipt("logIndex"))?,
+            "logIndex",
+        )?,
     }))
 }
 
@@ -235,7 +285,7 @@ fn parse_log(asset: Address, log: &serde_json::Value) -> Result<Option<TransferL
 pub(crate) fn parse_proof_receipt(
     query: &TransferProofQuery,
     asset: Address,
-    value: Option<serde_json::Value>,
+    value: Option<Value>,
 ) -> Result<ProofObservation, EvmRpcError> {
     let Some(value) = value else {
         return Ok(ProofObservation::Absent);
@@ -243,26 +293,18 @@ pub(crate) fn parse_proof_receipt(
     let object = value
         .as_object()
         .ok_or(EvmRpcError::InvalidReceipt("receipt object"))?;
-    let transaction = object
-        .get("transactionHash")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.parse::<B256>().ok())
-        .ok_or(EvmRpcError::InvalidReceipt("transactionHash"))?;
-    if transaction != query.transaction {
+    if object.get("blockNumber") == Some(&Value::Null) {
+        let transaction: B256 = parse_data(object.get("transactionHash"), "transactionHash")?;
+        if transaction != query.transaction || object.get("blockHash").is_some_and(|v| !v.is_null())
+        {
+            return Err(EvmRpcError::InvalidReceipt("pending receipt identity"));
+        }
+        return Ok(ProofObservation::Pending);
+    }
+    let receipt = ReceiptIdentity::parse(object)?;
+    if receipt.transaction != query.transaction {
         return Err(EvmRpcError::InvalidReceipt("transactionHash mismatch"));
     }
-    let block_number = object
-        .get("blockNumber")
-        .ok_or(EvmRpcError::InvalidReceipt("blockNumber"))?;
-    if block_number.is_null() {
-        return Ok(ProofObservation::Absent);
-    }
-    let block_number = parse_quantity(block_number, "blockNumber")?;
-    let block_hash = object
-        .get("blockHash")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.parse::<B256>().ok())
-        .ok_or(EvmRpcError::InvalidReceipt("blockHash"))?;
     let succeeded = match parse_quantity(
         object
             .get("status")
@@ -275,12 +317,12 @@ pub(crate) fn parse_proof_receipt(
     };
     let logs = object
         .get("logs")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
         .ok_or(EvmRpcError::InvalidReceipt("logs"))?;
     let mut credited = false;
     let mut matched = None;
     for log in logs {
-        let Some(transfer) = parse_log(asset, log)? else {
+        let Some(transfer) = parse_log(asset, receipt, log)? else {
             continue;
         };
         if transfer.to != query.pay_to {
@@ -291,6 +333,7 @@ pub(crate) fn parse_proof_receipt(
             matched = Some(TransferMatch::Matched {
                 payer: transfer.from,
                 value: transfer.value,
+                log_index: transfer.log_index,
             });
         }
     }
@@ -304,10 +347,36 @@ pub(crate) fn parse_proof_receipt(
         TransferMatch::NoMatchingTransfer
     };
     Ok(ProofObservation::Included(ProofReceipt {
-        block_number,
-        block_hash,
+        block_number: receipt.block_number,
+        block_hash: receipt.block_hash,
         outcome,
     }))
+}
+
+/// A null receipt alone does not distinguish a dropped transaction from one
+/// still in the mempool. A transaction lookup can establish only that we
+/// should wait. In particular, its sender is never evidence of the payer.
+pub(crate) fn unreceipted_transaction(
+    expected: B256,
+    chain_id: u64,
+    value: Option<&Value>,
+) -> Result<ProofObservation, EvmRpcError> {
+    let Some(value) = value else {
+        return Ok(ProofObservation::Absent);
+    };
+    let hash: B256 = parse_data(value.get("hash"), "hash")
+        .map_err(|_| EvmRpcError::InvalidTransaction("hash"))?;
+    if hash != expected {
+        return Err(EvmRpcError::InvalidTransaction("hash mismatch"));
+    }
+    // A legacy transaction can omit chainId. The head read still checks
+    // that both endpoints are serving the configured chain.
+    if let Some(id) = value.get("chainId")
+        && parse_quantity(id, "chainId").ok() != Some(chain_id)
+    {
+        return Err(EvmRpcError::InvalidTransaction("chainId"));
+    }
+    Ok(ProofObservation::Pending)
 }
 
 /// Reconcile the two readers. Agreement is required on the block and on the
@@ -331,8 +400,8 @@ pub(crate) fn merge_proofs(
     }
 }
 
-/// The answer available before any head read: everything except a matched
-/// transfer, whose finality still has to be established.
+/// Everything except a matched transfer can be classified without computing
+/// confirmation depth.
 pub(crate) fn settled_without_depth(
     merged: MergedProof,
 ) -> Result<TransferProofStatus, ProofReceipt> {
@@ -363,7 +432,7 @@ pub(crate) fn classify_matched_transfer(
     if required_confirmations == 0 {
         return Err(EvmRpcError::InvalidConfirmations);
     }
-    let TransferMatch::Matched { payer, value } = first.outcome else {
+    let TransferMatch::Matched { payer, value, .. } = first.outcome else {
         return Ok(TransferProofStatus::Pending);
     };
     if rechecked != MergedProof::Included(first) {
@@ -418,6 +487,9 @@ mod tests {
 
     fn transfer_log(emitter: Address, from: Address, to: Address, value: u64) -> serde_json::Value {
         json!({
+            "transactionHash": TRANSACTION.to_string(),
+            "blockNumber": "0x64",
+            "blockHash": BLOCK_HASH.to_string(),
             "address": format!("0x{}", hex(emitter.as_slice())),
             "topics": [format!("0x{}", hex(TRANSFER_TOPIC.as_slice())), word(from), word(to)],
             "data": format!("0x{}", hex(&U256::from(value).to_be_bytes::<32>())),
@@ -444,7 +516,9 @@ mod tests {
     ) -> Result<TransferMatch, Box<dyn std::error::Error>> {
         match parse_proof_receipt(&query(minimum), ASSET, Some(value))? {
             ProofObservation::Included(receipt) => Ok(receipt.outcome),
-            ProofObservation::Absent => Err("receipt was absent".into()),
+            ProofObservation::Absent | ProofObservation::Pending => {
+                Err("receipt was not mined".into())
+            }
         }
     }
 
@@ -460,6 +534,7 @@ mod tests {
         TransferMatch::Matched {
             payer: PAYER,
             value: U256::from(1_005_000_u64),
+            log_index: 0,
         }
     }
 
@@ -474,12 +549,16 @@ mod tests {
     #[test]
     fn overpayment_is_accepted_and_the_first_covering_log_wins()
     -> Result<(), Box<dyn std::error::Error>> {
+        let mut first_cover = transfer_log(ASSET, PAYER, PAY_TO, 2_000_000);
+        first_cover["logIndex"] = json!("0x1");
+        let mut second_cover = transfer_log(ASSET, OTHER, PAY_TO, 3_000_000);
+        second_cover["logIndex"] = json!("0x2");
         let value = receipt(
             "0x1",
             &[
                 transfer_log(ASSET, OTHER, PAY_TO, 10),
-                transfer_log(ASSET, PAYER, PAY_TO, 2_000_000),
-                transfer_log(ASSET, OTHER, PAY_TO, 3_000_000),
+                first_cover,
+                second_cover,
             ],
         );
         assert_eq!(
@@ -487,6 +566,7 @@ mod tests {
             TransferMatch::Matched {
                 payer: PAYER,
                 value: U256::from(2_000_000_u64),
+                log_index: 1,
             }
         );
         Ok(())
@@ -530,10 +610,19 @@ mod tests {
     }
 
     #[test]
-    fn other_event_shapes_from_the_token_are_ignored() -> Result<(), Box<dyn std::error::Error>> {
+    fn other_events_from_the_token_are_ignored() -> Result<(), Box<dyn std::error::Error>> {
         let mut approval = transfer_log(ASSET, PAYER, PAY_TO, 5_000_000);
         approval["topics"][0] =
             json!("0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925");
+        assert_eq!(
+            outcome(1, receipt("0x1", &[approval]))?,
+            TransferMatch::NoMatchingTransfer
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_erc20_evidence_is_not_a_definitive_mismatch() {
         // An ERC-721 style transfer indexes a third argument and has no data.
         let mut indexed_value = transfer_log(ASSET, PAYER, PAY_TO, 5_000_000);
         indexed_value["topics"] = json!([
@@ -546,23 +635,83 @@ mod tests {
         // A recipient topic with non-zero padding is not a canonical address.
         let mut dirty = transfer_log(ASSET, PAYER, PAY_TO, 5_000_000);
         dirty["topics"][2] = json!(format!("0x01{}{}", "0".repeat(22), hex(PAY_TO.as_slice())));
-        let value = receipt("0x1", &[approval, indexed_value, dirty]);
-        assert_eq!(outcome(1, value)?, TransferMatch::NoMatchingTransfer);
-        Ok(())
+        let mut truncated = transfer_log(ASSET, PAYER, PAY_TO, 5_000_000);
+        truncated["data"] = json!("0x01");
+        for log in [indexed_value, dirty, truncated] {
+            assert!(matches!(
+                parse_proof_receipt(&query(1), ASSET, Some(receipt("0x1", &[log]))),
+                Err(EvmRpcError::InvalidReceipt(_))
+            ));
+        }
     }
 
     #[test]
-    fn missing_or_blockless_receipts_are_absent() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_covering_log_must_belong_to_the_presented_transaction_and_fork() {
+        for (field, invalid) in [
+            (
+                "transactionHash",
+                json!(B256::repeat_byte(0x77).to_string()),
+            ),
+            ("blockNumber", json!("0x63")),
+            ("blockHash", json!(B256::repeat_byte(0x99).to_string())),
+            ("blockHash", Value::Null),
+            ("logIndex", json!("0x+1")),
+            ("address", json!(hex(ASSET.as_slice()))),
+            ("data", json!("ff".repeat(32))),
+        ] {
+            let mut log = transfer_log(ASSET, PAYER, PAY_TO, 5_000_000);
+            log[field] = invalid;
+            assert!(
+                matches!(
+                    parse_proof_receipt(&query(1), ASSET, Some(receipt("0x1", &[log]))),
+                    Err(EvmRpcError::InvalidReceipt(_))
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn blockless_receipts_are_pending_even_if_the_other_reader_sees_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             parse_proof_receipt(&query(1), ASSET, None)?,
             ProofObservation::Absent
         );
         let mut pending = receipt("0x1", &[]);
-        pending["blockNumber"] = serde_json::Value::Null;
+        pending["blockNumber"] = Value::Null;
+        assert!(matches!(
+            parse_proof_receipt(&query(1), ASSET, Some(pending.clone())),
+            Err(EvmRpcError::InvalidReceipt(_))
+        ));
+        pending["blockHash"] = Value::Null;
+        let observed = parse_proof_receipt(&query(1), ASSET, Some(pending))?;
+        assert_eq!(observed, ProofObservation::Pending);
         assert_eq!(
-            parse_proof_receipt(&query(1), ASSET, Some(pending))?,
-            ProofObservation::Absent
+            merge_proofs(observed, ProofObservation::Absent)?,
+            MergedProof::Pending
         );
+        assert_eq!(merge_proofs(observed, observed)?, MergedProof::Pending);
+        Ok(())
+    }
+
+    #[test]
+    fn no_receipt_is_not_proof_that_the_transaction_is_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut transaction = json!({"hash": TRANSACTION.to_string(), "chainId": "0x2105"});
+        let pending = unreceipted_transaction(TRANSACTION, 8_453, Some(&transaction))?;
+        let absent = unreceipted_transaction(TRANSACTION, 8_453, None)?;
+        assert_eq!(merge_proofs(pending, absent)?, MergedProof::Pending);
+        assert_eq!(merge_proofs(absent, absent)?, MergedProof::NotFound);
+        assert!(matches!(
+            unreceipted_transaction(TRANSACTION, 84_532, Some(&transaction)),
+            Err(EvmRpcError::InvalidTransaction(_))
+        ));
+        transaction["hash"] = json!(BLOCK_HASH.to_string());
+        assert!(matches!(
+            unreceipted_transaction(TRANSACTION, 8_453, Some(&transaction)),
+            Err(EvmRpcError::InvalidTransaction(_))
+        ));
         Ok(())
     }
 
@@ -586,6 +735,7 @@ mod tests {
             no_logs,
             receipt("0x2", &[]),
             receipt("0x01", &[]),
+            receipt("0x+1", &[]),
             receipt("1", &[]),
             receipt("0x1", &[removed]),
             receipt("0x1", &[short_topic]),
@@ -626,9 +776,15 @@ mod tests {
         let other_payer = ProofObservation::Included(included(TransferMatch::Matched {
             payer: OTHER,
             value: U256::from(1_005_000_u64),
+            log_index: 0,
+        }));
+        let other_log = ProofObservation::Included(included(TransferMatch::Matched {
+            payer: PAYER,
+            value: U256::from(1_005_000_u64),
+            log_index: 1,
         }));
         let reverted = ProofObservation::Included(included(TransferMatch::Reverted));
-        for conflicting in [other_block, other_payer, reverted] {
+        for conflicting in [other_block, other_payer, other_log, reverted] {
             assert!(matches!(
                 merge_proofs(agreed, conflicting),
                 Err(EvmRpcError::ReaderDisagreement(_))
