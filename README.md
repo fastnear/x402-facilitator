@@ -94,7 +94,8 @@ claim about settlement activity or volume. See the
   instance. The payer submits their own USDC transfer to a single-use deposit
   address, NEAR Intents delivers Circle USDC on NEAR to the merchant, and the
   facilitator only reads chain and delivery evidence and makes the deposit
-  address single-use. It is implemented but not deployed; see the
+  address single-use. The [reference rollout](docs/evidence/2026-12-28-v080-rollout.md)
+  keeps this method disabled. See the
   [implementation record](docs/near-intents-delivery.md).
 
 Native NEAR, arbitrary NEP-141 assets, non-Base EVM networks, wildcard payees,

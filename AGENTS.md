@@ -126,7 +126,8 @@ NEAR Intents delivery (`near-intents`, default off):
 - No facilitator fee (`appFees`), other binding mode, origin, or destination
   without a separate protocol and security review.
 - Its record, recorded upstream incompatibilities, and enablement gates are
-  in `docs/near-intents-delivery.md`. The method is not deployed.
+  in `docs/near-intents-delivery.md`. The method remains disabled on the
+  [reference deployment](docs/evidence/2026-12-28-v080-rollout.md).
 
 ## Settlement invariants
 

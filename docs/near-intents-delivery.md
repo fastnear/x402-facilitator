@@ -4,10 +4,10 @@ Living record of the `near-intents` asset delivery method in this repository:
 what upstream merged, what this facilitator implements, where it deliberately
 stops, and what must be true before an operator enables it.
 
-**Status (2026-12-28): implemented, off by default, not deployed.** No public
-instance advertises the method and no funded drill has been run. Nothing here
-is a deployment claim; a deployment needs a dated record under
-[`evidence/`](evidence/).
+**Status on 2026-12-28.** The [v0.8.0 reference rollout](evidence/2026-12-28-v080-rollout.md)
+installed the implementation and schema with delivery disabled. The public
+Base instance does not advertise the method. No live quote or funded drill
+has been run.
 
 This method is distinct from the proposed `intents-verifier` transfer method
 tracked in [near-intents-adoption-gates.md](near-intents-adoption-gates.md),
@@ -189,8 +189,10 @@ upstream specification and from official interoperability fixtures.
 - [ ] **D2 — Threat review.** A new transfer method and delivery mode is a
       [security review trigger](threat-model.md#security-review-triggers).
       The [delta](threat-model.md#near-intents-delivery-delta) is the input.
-- [ ] **D3 — PostgreSQL suite green.** Migration `0004` and every
-      database-backed test of the method have run in CI.
+- [x] **D3 — PostgreSQL suite green.** Migration `0004` and the database
+      tests passed in [CI](https://github.com/fastnear/x402-facilitator/actions/runs/52379880671).
+      The [upgrade rehearsal](evidence/2026-12-28-v080-rollout.md#rehearsal)
+      also checked compatibility with the previous binary.
 - [ ] **D4 — Dedicated credentials.** A 1Click partner key issued for this
       service alone, and an operation-token key generated on the host.
 - [ ] **D5 — Funded mainnet drills, each explicitly confirmed.** Dust-scale:
@@ -203,6 +205,10 @@ upstream specification and from official interoperability fixtures.
       not written from this repository complete a payment.
 - [ ] **D7 — Operations.** Alerting on the method's counter, a rehearsed
       runbook section, and a dated evidence record.
+
+Before selecting a drill amount, obtain a fresh `dry: true` exact-output
+estimate. The [December observations](evidence/2026-12-28-v080-rollout.md#rehearsal)
+showed a bridge minimum above the ordinary 1,000-unit demo price.
 
 Operator steps are in the [runbook](runbook.md#near-intents-delivery),
 configuration keys in [configuration](configuration.md#near-intents-delivery),
