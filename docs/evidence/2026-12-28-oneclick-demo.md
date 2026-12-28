@@ -16,8 +16,17 @@ and rejected a changed amount. The [repeatable demo](../runbook.md#near-intents-
 also returned HTTP 201 for 500,000 units. Recheck before each drill because
 the bridge minimum and input estimate can change.
 
+The primary and archival NEAR readers both reported a positive USDC
+`storage_balance_of` for `count.mike.near` at final block 231,128,024.
+This checks the recipient's token registration separately from the estimate.
+
 The public Base facilitator advertised only direct settlement. Unpaid
 `POST /work` requests to Base, NEAR mainnet and NEAR testnet returned
 HTTP 402 with their original 1,000-unit price. The delivery demo called the
 public 1Click quote endpoint directly. No partner key, deposit address,
 operation token, signed payment or transfer was involved.
+
+At 22:00 UTC the inactive activation checklist was updated to use a
+500,000-unit output for the dry demo. All three staged checksums passed.
+The configuration fragment and credential template stayed unchanged.
+No service was restarted or enabled.

@@ -987,29 +987,33 @@ mod tests {
         let echo = response["quoteRequest"]
             .as_object()
             .context("quote request")?;
-        let request = sent.as_object().context("request")?;
-        // 1Click adds fractional seconds to the UTC timestamp.
+        // The signature omits some route settings. Allow only 1Click's
+        // observed defaults and millisecond formatting of the same deadline.
+        let deadline = refund_deadline(sent.as_object().context("request")?)?;
+        ensure!(refund_deadline(echo)? == deadline, "deadline changed");
+        let mut expected = sent.clone();
+        expected["deadline"] = echo["deadline"].clone();
+        expected["appFees"] = json!([]);
+        expected["insured"] = json!(false);
+        expected["confidentiality"] = json!("public");
+        expected["quoteWaitingTimeMs"] = json!(0);
         ensure!(
-            refund_deadline(echo)? == refund_deadline(request)?,
-            "deadline changed"
+            response["quoteRequest"] == expected,
+            "changed route or amount"
         );
-        for (key, value) in request {
-            if key != "deadline" {
-                ensure!(echo.get(key) == Some(value), "changed request field {key}");
-            }
-        }
         let quote = &response["quote"];
         ensure!(
             echo.get("dry") == Some(&Value::Bool(true))
-                && quote.get("depositAddress").is_none()
-                && quote.get("depositMemo").is_none(),
-            "expected a dry estimate"
-        );
-        ensure!(
-            echo.get("appFees")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty),
-            "unexpected application fees"
+                && [
+                    "depositAddress",
+                    "depositMemo",
+                    "customRecipientMsg",
+                    "virtualChainRecipient",
+                    "virtualChainRefundRecipient"
+                ]
+                .iter()
+                .all(|key| quote.get(*key).is_none()),
+            "expected a dry estimate for direct delivery"
         );
         ensure!(
             quote["amountOut"] == sent["amount"] && quote["minAmountOut"] == sent["amount"],
@@ -1043,6 +1047,9 @@ mod tests {
         let mut unexpected_deposit = captured.clone();
         unexpected_deposit["quote"]["depositAddress"] = json!(DEPOSIT);
         assert!(check_dry_demo(&sent, &unexpected_deposit).is_err());
+        let mut changed_route = captured.clone();
+        changed_route["quoteRequest"]["insured"] = json!(true);
+        assert!(check_dry_demo(&sent, &changed_route).is_err());
         // The staging key of the SDK vectors is a different key.
         let staging: PublicKey = fixtures["sdkVectors"]["publicKey"]
             .as_str()
