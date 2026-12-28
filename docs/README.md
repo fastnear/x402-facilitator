@@ -50,6 +50,9 @@ the current source tree rather than the state of a public deployment.
 
 ## Research and project history
 
+- [NEAR Intents delivery record](near-intents-delivery.md) — the merged
+  `near-intents` delivery method: what is implemented (off by default),
+  recorded upstream incompatibilities, and the gates before it is enabled.
 - [NEAR Intents adoption gates](near-intents-adoption-gates.md) and
   [Verifier method design](near-intents-verifier-design.md) — proposed
   mainnet-only transfer method in the existing NEAR provider and service.

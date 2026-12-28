@@ -111,6 +111,8 @@ The service owns:
 - API-key authentication and exact policy lookup;
 - per-key request limits and sponsorship budgets;
 - durable idempotency and settlement state;
+- the optional client-submitted `near-intents` path, including its per-client
+  quote limit and its single-use claim;
 - active-instance leadership and startup reconciliation;
 - secret redaction, request IDs, and OTLP export;
 - health and sanitized readiness (chain-appropriate checks: RPC finality and
@@ -124,8 +126,9 @@ infrastructure are HTTP errors.
 ### Administration boundary
 
 `x402-near-admin` uses explicit database or configuration inputs to apply
-migrations, manage API clients and exact payee policies, rotate or revoke
-credentials, set budgets, and start an operator-directed reconciliation.
+migrations, manage API clients and exact payee and near-intents destination
+policies, rotate or revoke credentials, set budgets, generate signer and
+operation-token key files, and start an operator-directed reconciliation.
 It is not exposed over HTTP. Migration credentials are never supplied to the
 service process.
 
@@ -190,6 +193,55 @@ Chain-specific terminal proof:
 Concurrent calls for the same payment join or return the recorded result. A
 different identifier cannot make the same authorization payable twice.
 
+## Client-submitted settlement (`near-intents`)
+
+A Base mainnet instance may enable one client-submitted method: the
+`near-intents` asset delivery method over the `transaction-proof` transfer
+method ([implementation record](near-intents-delivery.md)). It is off unless
+the configuration carries a `near_intents` block.
+
+It is a second path through `/settle`, not a variation of the spine above,
+because the facilitator's role is different. The payer broadcasts their own
+transfer and NEAR Intents delivers to the merchant, so the facilitator signs
+nothing, sponsors nothing, and has no in-flight submission to recover:
+
+```mermaid
+sequenceDiagram
+    participant C as Payer
+    participant R as Resource server
+    participant F as Facilitator
+    participant O as 1Click (NEAR Intents)
+    participant B as Base
+    R->>F: /settle with the quote payload
+    F->>O: one live exact-output quote
+    F-->>R: requirements_unresolved (deposit address, amount, token)
+    C->>B: USDC transfer to the deposit address
+    R->>F: /settle with the transfer payload
+    F->>B: transfer log at confirmation depth, both readers
+    F->>O: delivery status for the deposit address
+    F-->>R: settlement_pending, or the receipt after one atomic claim
+```
+
+- `protocol.rs` routes a request here only when the resource server's own
+  `paymentRequirements.extra.assetTransferMethod` is `transaction-proof` on
+  an eip155 network. A client cannot select the method through `accepted`
+  alone, and the legacy v1 dialect cannot select it at all.
+- The engine (`near_intents/engine.rs`) is free of HTTP and SQL. It reaches
+  the store through the `Ledger` trait and the origin network through the
+  `OriginReader` trait. `ChainProvider` implements the reader, so the method
+  stays behind the same enum seam; the NEAR arm answers that origin evidence
+  is unavailable.
+- A quote is stateless. The operation token is an HMAC over the deposit
+  address, amount, resource, and destination terms under a facilitator key.
+- The only write is the claim: an insert of the consumption key
+  `<network>:<deposit address>` that fails if the key exists and enforces the
+  token's window against the database clock in the same statement. There is
+  no nonterminal row, so startup reconciliation and the readiness gate have
+  nothing to do for this method. Dropping a request at any point leaves
+  either nothing or a complete claim.
+- Indeterminate evidence from the chain, 1Click, or the store is a retryable
+  `503` and changes no state, as on the spine.
+
 ## Journal and recovery
 
 The source of truth is PostgreSQL. The minimum logical records are:
@@ -198,6 +250,8 @@ The source of truth is PostgreSQL. The minimum logical records are:
 | --- | --- |
 | API client | Public identifier/prefix, HMAC digest, status, rate and sponsorship policy |
 | Payee policy | Exact client, network, asset, and `pay_to` tuple |
+| near-intents destination policy | Exact client, origin network and asset, destination network and asset, and merchant recipient |
+| near-intents consumption | Single-use key `<network>:<deposit address>`, client, optional identifier and request fingerprint, origin transaction, the receipt returned, credential expiry, and the earliest time the row may be removed |
 | Settlement | Scoped chain-enforced payment anchor, identifier/fingerprint, policy snapshot, lifecycle and attempt count, exact signed submission, minimal authorization metadata (delegate identity on NEAR; ERC-3009 validity window on eip155), signer, terminal evidence, and response |
 | Daily sponsorship ledger | Atomic reservation and actual sponsored cost by instance/client/day |
 

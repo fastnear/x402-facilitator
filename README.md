@@ -90,6 +90,12 @@ claim about settlement activity or volume. See the
   `SuccessValue`.
 - EVM succeeds only at the configured confirmation depth and re-evaluates a
   mined transaction that disappears before terminality.
+- Optional and off by default: `near-intents` delivery on a Base mainnet
+  instance. The payer submits their own USDC transfer to a single-use deposit
+  address, NEAR Intents delivers Circle USDC on NEAR to the merchant, and the
+  facilitator only reads chain and delivery evidence and makes the deposit
+  address single-use. It is implemented but not deployed; see the
+  [implementation record](docs/near-intents-delivery.md).
 
 Native NEAR, arbitrary NEP-141 assets, non-Base EVM networks, wildcard payees,
 anonymous settlement, gas-key relayers, and runtime-loaded third-party chain
@@ -134,7 +140,9 @@ present they must contain the same key. Expected payment rejection is an HTTP
 idempotency conflict, and indeterminate infrastructure use HTTP errors.
 
 The normative wire contract is [OpenAPI 3.1](docs/openapi.yaml). It documents
-the canonical v2 NEAR/EVM payload union and the gated EVM-only v1 transport.
+the canonical v2 NEAR/EVM payload union, the gated EVM-only v1 transport, and
+the optional `near-intents` request branch, whose two payloads both go to
+`/settle`.
 Reference instances are manually allowlisted; their
 [access-request process](docs/reference-access.md) is separate from the
 self-hosting instructions below.

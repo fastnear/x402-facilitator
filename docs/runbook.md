@@ -119,6 +119,19 @@ post-migration baseline backup until the rewrite completes, and retire the old
 backup/WAL at the end of the reviewed rollback-retention window. Record that
 external retention decision in the sanitized upgrade evidence.
 
+Migration `0004` is additive: it creates `near_intents_destinations` and
+`near_intents_consumptions` and changes no existing table. Every instance
+needs it before promotion, on every network and whether or not the method
+will be enabled there, because startup requires every embedded migration.
+An instance that leaves the method off never reads or writes the two tables
+and needs no privilege on them. An instance that enables it needs the service
+role to hold `SELECT` on `near_intents_destinations` and `SELECT, INSERT` on
+`near_intents_consumptions`; grant those as the owner role if the deployment
+grants table by table. The observer role gets neither table: they hold
+recipient accounts, payment identifiers, and stored receipts. The previous
+release ignores both tables, so rolling the binary back needs no schema
+change.
+
 ## Startup and readiness
 
 Startup must remain unready until the service:
@@ -141,6 +154,69 @@ policy, and confirmation depth.
 
 `/healthz` proves only process liveness. Route paid traffic only while
 `/readyz` returns 200.
+
+## NEAR Intents delivery
+
+The `near-intents` method is optional, off by default, and for a Base mainnet
+instance only. Read the
+[implementation record](near-intents-delivery.md) first. Its gates, including
+the threat review and funded drills, come before enabling the method on any
+instance that serves real payers. Nothing below is authority to enable it.
+
+To enable it on an instance:
+
+1. Apply migration `0004` and grant the service role the two privileges
+   above.
+2. Obtain a 1Click partner key for this service alone. Generate the
+   operation-token key on the host with
+   `x402-near-admin key generate-near-intents-token-key`. Install both as
+   root-owned mode-0600 credential files through a drop-in based on
+   `deploy/systemd/x402-near-intents-credentials.conf.example`.
+3. Add the `near_intents` block to the instance configuration, starting from
+   `deploy/config/base-near-intents.json.example`. Confirm `api_base_url` and
+   `quote_signing_public_key` against 1Click's own published values rather
+   than this repository.
+4. For each API client that will sell through the method, record the review
+   of the merchant's destination account, then add one exact row with
+   `x402-near-admin client allow-near-intents-destination`.
+5. Restart the instance. The log carries `near_intents_enabled`, `/readyz`
+   returns 200, and `/supported` shows the `transaction-proof` and
+   `near-intents` capabilities on the v2 kind. `/llms.txt` gains one line.
+6. Run the funded drills only through the safety gate at the top of this
+   runbook. The facilitator broadcasts nothing in this method, but a live
+   quote allocates a real deposit address and the drill moves a payer's
+   funds, so each drill needs its own explicit confirmation of network, asset
+   and atomic amount, payer, deposit address, and merchant recipient.
+
+To disable it, remove the block and restart. Unredeemed quotes then cannot be
+settled here: a payer who already deposited is still delivered to or refunded
+by 1Click, but the resource server gets `unsupported_asset_transfer_method`.
+Prefer to stop new quotes at the resource servers first and remove the block
+after the longest outstanding token has expired (deposit window plus
+`token_grace_seconds`).
+
+Operating notes:
+
+- **Counter.** `x402_near_intents_settlements_total` has two bounded labels:
+  `round` (`quote`, `transfer`, `request`) and `result` (an x402 reason code
+  or a fixed word such as `quoted`, `settled`, `replayed`, `rate_limited`).
+  Alert on a sustained share of `near_intents_unavailable`,
+  `rpc_unavailable`, or `database_unavailable`.
+- **Token-key rotation.** Generate a key with a new key id, move the current
+  key file to the previous-key credential, install the new key, and restart.
+  Remove the previous key only after every token minted under it has expired.
+  Removing it earlier turns outstanding quoted entries into
+  `invalid_exact_transaction_proof_credential`; those payers are still
+  delivered to or refunded by 1Click.
+- **Retention.** Consumption rows are not pruned automatically. A row may be
+  removed no earlier than its `retain_until`; removing it earlier would let a
+  still-valid token redeem the same deposit address again.
+- **Rate limits.** Every `settlement_pending` retry is a `/settle` call and
+  counts against the client's settle rate. Size `settle_per_minute` and the
+  client's settle rate for two calls per payment plus pending retries.
+- **Readiness.** The method does not add a readiness check. 1Click being
+  unreachable is answered per request with a retryable 503 and does not take
+  the instance out of service for ordinary settlement.
 
 ## Review an inbound integration
 
@@ -166,6 +242,9 @@ At least daily, and after every restart or provider incident:
 - compare signer balance with warning and hard-stop thresholds;
 - inspect counts and ages of nonterminal states without exposing payer,
   authorization, transaction, or API-key material;
+- on an instance that enables `near-intents`, review the method's counter by
+  result and the count and age of consumption rows, without exposing deposit
+  addresses, recipients, identifiers, or stored receipts;
 - verify database backups and the age of the last restore drill;
 - review API-client budgets, policy changes, and credential rotations;
 - check certificate expiry and the reverse proxy's authentication-header
@@ -240,6 +319,30 @@ on both independent RPCs, keep the relayer quarantined and the instance
 unready. For EVM, a mined transaction that disappears before the required
 confirmation depth returns to nonterminal reconciliation.
 
+### NEAR Intents delivery cannot determine a result
+
+A `503` with `near_intents_unavailable` means 1Click did not give a usable
+answer: an outage, a timeout, a redirect, an authentication failure, a quote
+that did not echo the request or did not verify, or a status of an unknown
+shape. Nothing was recorded and the client retries with the same quoted
+entry. Protected logs carry only a fixed reason label. Check the partner
+key, the configured origin, and the quote-signing key before anything else; a
+rotated 1Click signing key shows as every quote failing closed.
+
+Never settle from origin evidence alone, never record a consumption row by
+hand, and never tell a merchant a payment succeeded on any basis other than a
+`success: true` receipt. A payer whose deposit is confirmed but whose
+delivery stays pending past the refund deadline is refunded by 1Click to
+their `refundTo`; `invalid_exact_near_intents_payment_failed` then reports
+the status. `KYT_BLOCKED` means 1Click holds the deposit: the payer must
+resolve it with NEAR Intents, and the facilitator can only report it.
+
+If the operation-token key is suspected compromised, rotate it without
+installing the old key as the previous key. Outstanding quoted entries stop
+redeeming; their payers are still delivered to or refunded by 1Click. If the
+partner key is suspected compromised, have 1Click revoke it, then install the
+replacement.
+
 ### Database is unavailable or restored
 
 Stop paid traffic until leadership, schema compatibility, journal integrity,
@@ -247,6 +350,12 @@ and reconciliation are re-established. After a restore, prove that the restore
 point does not omit a broadcast that the chain may still accept. If that
 cannot be proven, keep the instance unready and escalate; do not create fresh
 submissions for uncertain rows.
+
+On an instance that enables `near-intents`, a restore point that omits a
+consumption row lets the same deposit address be redeemed again while its
+token is valid. Before serving the method again, either prove no claim was
+lost or rotate the operation-token key without a previous key, which voids
+every outstanding quoted entry.
 
 ### RPCs disagree
 
