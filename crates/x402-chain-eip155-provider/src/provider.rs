@@ -41,6 +41,10 @@ use crate::settle::{
     UnsupportedSignature, build_transfer_domain, classify_settleable_signature,
     eip712_transfer_hash, settlement_calldata,
 };
+use crate::transfer_proof::{
+    ProofObservation, TransferProofQuery, TransferProofStatus, classify_matched_transfer,
+    merge_proofs, parse_proof_receipt, settled_without_depth,
+};
 
 const BASE_GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
 
@@ -1742,6 +1746,67 @@ impl EvmChainProvider {
             head_block,
             required_confirmations,
         )
+    }
+
+    /// Observe a client-submitted transfer for the `transaction-proof` asset
+    /// transfer method. Read-only: nothing is signed, broadcast, or sponsored.
+    ///
+    /// Both readers must agree on the receipt and on the matching `Transfer`
+    /// log of the configured asset. A matched transfer is confirmed only when
+    /// it is unchanged after the conservative head read and at or beyond this
+    /// provider's confirmation depth; everything short of that is
+    /// [`TransferProofStatus::Pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvmRpcError`] when an endpoint is unavailable, a receipt is
+    /// malformed, or the readers conflict. Callers must treat that as
+    /// indeterminate, never as a rejection of the payment.
+    pub async fn observe_transfer(
+        &self,
+        query: &TransferProofQuery,
+    ) -> Result<TransferProofStatus, EvmRpcError> {
+        let first = self.merged_proof(query).await?;
+        let matched = match settled_without_depth(first) {
+            Ok(status) => return Ok(status),
+            Err(matched) => matched,
+        };
+        let head_block = self.safe_block_number().await?;
+        let rechecked = self.merged_proof(query).await?;
+        classify_matched_transfer(matched, rechecked, head_block, self.required_confirmations)
+    }
+
+    async fn merged_proof(
+        &self,
+        query: &TransferProofQuery,
+    ) -> Result<crate::transfer_proof::MergedProof, EvmRpcError> {
+        let (primary, backup) = tokio::join!(
+            retry_transient(
+                || self.proof_receipt_once(&self.primary_reader, query),
+                |_| true,
+            ),
+            retry_transient(
+                || self.proof_receipt_once(&self.backup_reader, query),
+                |_| true,
+            ),
+        );
+        merge_proofs(primary?, backup?)
+    }
+
+    async fn proof_receipt_once(
+        &self,
+        provider: &DynProvider,
+        query: &TransferProofQuery,
+    ) -> Result<ProofObservation, EvmRpcError> {
+        let value = provider
+            .client()
+            .request::<_, Option<serde_json::Value>>(
+                "eth_getTransactionReceipt",
+                (query.transaction,),
+            )
+            .await
+            .map_err(|_| EvmRpcError::Rpc)?;
+        parse_proof_receipt(query, self.asset, value)
     }
 
     async fn receipt_once(
