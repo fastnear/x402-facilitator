@@ -801,6 +801,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
+    use anyhow::{Context, ensure};
     use axum::Router;
     use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -959,18 +960,128 @@ mod tests {
         Ok(())
     }
 
+    // The bridge minimum varies independently of our direct /work price.
+    // Only the output is fixed. Never reuse a captured Base input amount.
+    fn dry_demo_request(deadline: DateTime<Utc>) -> Value {
+        let mut body = QuoteParameters {
+            amount: "500000",
+            recipient: "count.mike.near",
+            refund_to: "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+            slippage_tolerance_bps: 100,
+            ..parameters(deadline)
+        }
+        .body();
+        body["dry"] = json!(true);
+        body
+    }
+
+    fn check_dry_demo(sent: &Value, response: &Value) -> anyhow::Result<u128> {
+        let signer: PublicKey = fixtures()?["liveDryQuote"]["publicKey"]
+            .as_str()
+            .context("missing public key")?
+            .parse()?;
+        ensure!(
+            quote_signature_is_valid(response, &signer),
+            "invalid quote signature"
+        );
+        let echo = response["quoteRequest"]
+            .as_object()
+            .context("quote request")?;
+        let request = sent.as_object().context("request")?;
+        // 1Click adds fractional seconds to the UTC timestamp.
+        ensure!(
+            refund_deadline(echo)? == refund_deadline(request)?,
+            "deadline changed"
+        );
+        for (key, value) in request {
+            if key != "deadline" {
+                ensure!(echo.get(key) == Some(value), "changed request field {key}");
+            }
+        }
+        let quote = &response["quote"];
+        ensure!(
+            echo.get("dry") == Some(&Value::Bool(true))
+                && quote.get("depositAddress").is_none()
+                && quote.get("depositMemo").is_none(),
+            "expected a dry estimate"
+        );
+        ensure!(
+            echo.get("appFees")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty),
+            "unexpected application fees"
+        );
+        ensure!(
+            quote["amountOut"] == sent["amount"] && quote["minAmountOut"] == sent["amount"],
+            "wrong destination amount"
+        );
+        let input = quote["amountIn"]
+            .as_str()
+            .and_then(positive_amount)
+            .context("invalid input amount")?;
+        ensure!(
+            quote["minAmountIn"]
+                .as_str()
+                .and_then(positive_amount)
+                .is_some_and(|minimum| minimum <= input),
+            "invalid minimum input"
+        );
+        Ok(input)
+    }
+
     #[test]
     fn a_live_production_dry_quote_verifies_under_the_published_key() -> TestResult {
         let fixtures = fixtures()?;
         let live = &fixtures["liveDryQuote"];
-        let signer: PublicKey = live["publicKey"].as_str().ok_or("key")?.parse()?;
-        assert!(quote_signature_is_valid(&live["response"], &signer));
+        let captured = &live["response"];
+        let request = captured["quoteRequest"].as_object().ok_or("request")?;
+        let sent = dry_demo_request(refund_deadline(request)?);
+        assert_eq!(check_dry_demo(&sent, captured)?, 505_206);
+        let mut too_small = sent.clone();
+        too_small["amount"] = json!("1000");
+        assert!(check_dry_demo(&too_small, captured).is_err());
+        let mut unexpected_deposit = captured.clone();
+        unexpected_deposit["quote"]["depositAddress"] = json!(DEPOSIT);
+        assert!(check_dry_demo(&sent, &unexpected_deposit).is_err());
         // The staging key of the SDK vectors is a different key.
         let staging: PublicKey = fixtures["sdkVectors"]["publicKey"]
             .as_str()
             .ok_or("key")?
             .parse()?;
         assert!(!quote_signature_is_valid(&live["response"], &staging));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "opt-in public 1Click estimate, never allocates a deposit"]
+    async fn oneclick_dry_demo() -> TestResult {
+        let sent = dry_demo_request(Utc::now() + chrono::Duration::minutes(10));
+        assert_eq!(sent["dry"], true);
+        let mut response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .post("https://1click.chaindefuser.com/v0/quote")
+            .json(&sent)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if !matches!(status, 200 | 201) {
+            return Err(OneClickError::Status(status).into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(OneClickError::TooLarge.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let input = check_dry_demo(&sent, &parse_json(&bytes)?)?;
+        let output = sent["amount"].as_str().context("missing demo amount")?;
+        println!(
+            "HTTP {status}, verified dry estimate of {input} atomic Base USDC for {output} atomic NEAR USDC"
+        );
         Ok(())
     }
 

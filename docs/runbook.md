@@ -169,6 +169,19 @@ instance only. Read the
 the threat review and funded drills, come before enabling the method on any
 instance that serves real payers. Nothing below is authority to enable it.
 
+To check whether 1Click can currently deliver **0.50 USDC** on NEAR for
+Base USDC, run the dry demo from the repository root. It sends one public
+`dry: true` request without credentials and checks the signed estimate,
+recipient, route and exact output. No deposit address is needed.
+
+```sh
+cargo test --locked -p x402-near-facilitator --lib oneclick_dry_demo -- --ignored --nocapture
+```
+
+The displayed Base input is an estimate. If the request fails, stop and
+check the current bridge minimum and route availability. Keep the direct
+payment price and facilitator minimum independent of the bridge minimum.
+
 To enable it on an instance:
 
 1. Apply migration `0004` and grant the service role the two privileges

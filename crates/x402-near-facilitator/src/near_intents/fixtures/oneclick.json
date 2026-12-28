@@ -137,19 +137,19 @@
     }
   },
   "liveDryQuote": {
-    "source": "POST https://1click.chaindefuser.com/v0/quote with dry: true, captured 2026-12-28. A dry quote allocates no deposit address. refundTo is the address of the well-known secp256k1 private key 1 and recipient is the all-zero implicit NEAR account; neither belongs to anyone.",
+    "source": "POST https://1click.chaindefuser.com/v0/quote with dry: true, captured 2026-12-28 for the 0.50 USDC delivery demo. The public NEAR demo recipient and an example refund address are used only for an estimate. No deposit address was allocated. The unsigned correlation ID is omitted.",
     "publicKey": "ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc",
     "publicKeySource": "ONE_CLICK_MANAGER_PUB_KEY in https://github.com/defuse-protocol/one-click-sdk-typescript/blob/ae8b24e064785c8cba8081263e03e52fed4de089/src/quote-signature.ts",
     "response": {
       "quote": {
-        "amountIn": "1005333",
-        "amountInFormatted": "1.005333",
-        "amountInUsd": "1.005019336104",
-        "minAmountIn": "1000306",
-        "amountOut": "1000000",
-        "amountOutFormatted": "1.0",
-        "amountOutUsd": "0.999688000000",
-        "minAmountOut": "1000000",
+        "amountIn": "505206",
+        "amountInFormatted": "0.505206",
+        "amountInUsd": "0.505051912170",
+        "minAmountIn": "500153",
+        "amountOut": "500000",
+        "amountOutFormatted": "0.5",
+        "amountOutUsd": "0.499847500000",
+        "minAmountOut": "500000",
         "timeEstimate": 37,
         "refundFee": "2400",
         "withdrawFee": "0"
@@ -158,24 +158,23 @@
         "dry": true,
         "depositMode": "SIMPLE",
         "swapType": "EXACT_OUTPUT",
-        "slippageTolerance": 50,
+        "slippageTolerance": 100,
         "originAsset": "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
         "depositType": "ORIGIN_CHAIN",
         "destinationAsset": "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
-        "amount": "1000000",
+        "amount": "500000",
         "refundTo": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
         "refundType": "ORIGIN_CHAIN",
-        "recipient": "0000000000000000000000000000000000000000000000000000000000000000",
+        "recipient": "count.mike.near",
         "recipientType": "DESTINATION_CHAIN",
-        "deadline": "2026-12-28T18:52:01.000Z",
+        "deadline": "2026-12-28T22:05:35.000Z",
         "confidentiality": "public",
         "quoteWaitingTimeMs": 0,
         "insured": false,
         "appFees": []
       },
-      "signature": "ed25519:vd891Vta2AeHZBz1TzyogYSma1GAgkssjjdt8Q8nmsrWp9CzRs6nrq6UHpmHWbifdYuFeUs7YhmTrNvJzSbpecJ",
-      "timestamp": "2026-12-28T18:42:01.582Z",
-      "correlationId": "798d87a4-d41d-455b-a9b7-1fc2bdeb4007"
+      "signature": "ed25519:23aWaJVq3BA9g1ubygA9Ktxh51En7m26WQcSfJtrN6nrFYcfZfwW5pMeJvY1RcytuvUAxMtBJeDAPtNmwdq5VZXR",
+      "timestamp": "2026-12-28T21:55:35.127Z"
     }
   },
   "tokens": {
