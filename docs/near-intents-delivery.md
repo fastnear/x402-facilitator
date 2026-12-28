@@ -206,9 +206,16 @@ upstream specification and from official interoperability fixtures.
 - [ ] **D7 — Operations.** Alerting on the method's counter, a rehearsed
       runbook section, and a dated evidence record.
 
-Before selecting a drill amount, obtain a fresh `dry: true` exact-output
-estimate. The [December observations](evidence/2026-12-28-v080-rollout.md#rehearsal)
-showed a bridge minimum above the ordinary 1,000-unit demo price.
+## Dry delivery demo
+
+The Base-to-NEAR demo requests **0.50 USDC** (500,000 atomic units) for
+`count.mike.near`. Only the NEAR output is fixed. The Base input and the
+bridge minimum can change. The [price check](evidence/2026-12-28-oneclick-demo.md)
+records why the direct `/work` price of 0.001 USDC was too low for this route.
+
+Run the [dry check](runbook.md#near-intents-delivery) before selecting a drill
+amount. It works while delivery is disabled and does not satisfy the funded
+drill or interoperability gates.
 
 Operator steps are in the [runbook](runbook.md#near-intents-delivery),
 configuration keys in [configuration](configuration.md#near-intents-delivery),
