@@ -17,6 +17,9 @@ use x402_near_facilitator::config::{
     Environment, SecretFiles, ServiceConfig, is_evm_address, network_environment, read_secret,
 };
 use x402_near_facilitator::leadership::{LeadershipHandle, ReadinessState};
+use x402_near_facilitator::near_intents::engine::DestinationRoute;
+use x402_near_facilitator::near_intents::oneclick::asset_id;
+use x402_near_facilitator::near_intents::token::TokenKey;
 use x402_near_facilitator::service::{AppState, reconcile};
 use x402_near_facilitator::store::{ApiClient, PgStore};
 use x402_near_facilitator::telemetry::TelemetryGuard;
@@ -107,6 +110,28 @@ enum ClientCommand {
         #[arg(long)]
         pay_to: String,
     },
+    /// Add one exact near-intents destination row: the origin asset a payer
+    /// pays, and the destination asset and recipient the merchant receives.
+    AllowNearIntentsDestination {
+        #[command(flatten)]
+        database: DatabaseArgs,
+        #[arg(long)]
+        client_id: Uuid,
+        /// The origin network of the instance that serves the method.
+        #[arg(long)]
+        network: String,
+        /// The origin asset: that network's canonical Circle USDC.
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        destination_network: String,
+        /// The destination asset: that network's canonical Circle USDC.
+        #[arg(long)]
+        destination_asset: String,
+        /// The merchant account that receives the destination asset.
+        #[arg(long)]
+        recipient: String,
+    },
     /// Replace the client's UTC daily sponsorship cap.
     SetBudget {
         #[command(flatten)]
@@ -118,6 +143,9 @@ enum ClientCommand {
     },
 }
 
+// The variant names are the operator-facing subcommand names, and every key
+// subcommand generates one.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Subcommand)]
 enum KeyCommand {
     /// Write a new ED25519 secret to a mode-0600, create-new file.
@@ -130,6 +158,17 @@ enum KeyCommand {
     GenerateEvmRelayer {
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Write a new near-intents operation-token HMAC key to a mode-0600,
+    /// create-new file; print only its key id. Every rotation needs a key id
+    /// that differs from the key it replaces.
+    GenerateNearIntentsTokenKey {
+        #[arg(long)]
+        output: PathBuf,
+        /// 1 to 32 characters of `[A-Za-z0-9_-]`. Public: it prefixes every
+        /// token minted with the key.
+        #[arg(long)]
+        key_id: String,
     },
 }
 
@@ -255,6 +294,47 @@ async fn client(command: ClientCommand) -> Result<()> {
             println!("updated_client_id={client_id}");
             Ok(())
         }
+        ClientCommand::AllowNearIntentsDestination {
+            database,
+            client_id,
+            network,
+            asset,
+            destination_network,
+            destination_asset,
+            recipient,
+        } => {
+            let route = DestinationRoute {
+                origin_network: &network,
+                origin_asset: &asset,
+                destination_network: &destination_network,
+                destination_asset: &destination_asset,
+                recipient: &recipient,
+            };
+            validate_near_intents_destination(&route)?;
+            let store = connect(&database.database_url_file).await?;
+            let environment = parse_environment(
+                &store
+                    .client_environment(client_id)
+                    .await
+                    .context("load client environment")?,
+            )?;
+            // Both ends of the route must belong to the client's deployment
+            // tier, as a payee's network must.
+            for end in [&network, &destination_network] {
+                if network_environment(end) != Some(environment) {
+                    bail!(
+                        "network {end} does not match the client environment tier {}",
+                        environment_name(environment)
+                    );
+                }
+            }
+            store
+                .allow_near_intents_destination(client_id, &route)
+                .await
+                .context("allow near-intents destination")?;
+            println!("updated_client_id={client_id}");
+            Ok(())
+        }
         ClientCommand::SetBudget {
             database,
             client_id,
@@ -297,6 +377,20 @@ fn key(command: KeyCommand) -> Result<()> {
             let address = x402_chain_eip155_provider::provider::generate_signer_key_file(&output)
                 .with_context(|| format!("create {}", output.display()))?;
             println!("{address}");
+            Ok(())
+        }
+        KeyCommand::GenerateNearIntentsTokenKey { output, key_id } => {
+            let material =
+                TokenKey::generate_material(&key_id).context("generate operation-token key")?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&output)
+                .with_context(|| format!("create {}", output.display()))?;
+            writeln!(file, "{}", material.as_str()).context("write operation-token key")?;
+            file.sync_all().context("sync operation-token key")?;
+            println!("key_id={key_id}");
             Ok(())
         }
     }
@@ -398,6 +492,57 @@ fn validate_exact_policy(network: &str, asset: &str, pay_to: &str) -> Result<()>
             }
         }
         _ => bail!("network must be a supported near or eip155 network"),
+    }
+    Ok(())
+}
+
+/// A near-intents destination row must name assets this build can actually
+/// route: an EVM origin (upstream binds `transaction-proof` to EVM networks
+/// only) and, on both ends, a network's canonical Circle USDC as pinned from
+/// the 1Click token list. There is no wildcard value.
+fn validate_near_intents_destination(route: &DestinationRoute<'_>) -> Result<()> {
+    if !route.origin_network.starts_with("eip155:") {
+        bail!("the origin network must be an eip155 network");
+    }
+    if route.origin_network == route.destination_network {
+        bail!("the destination network must differ from the origin network");
+    }
+    if !is_evm_address(route.origin_asset)
+        || asset_id(
+            route.origin_network,
+            &route.origin_asset.to_ascii_lowercase(),
+        )
+        .is_none()
+    {
+        bail!(
+            "asset must be the canonical Circle USDC address of {}",
+            route.origin_network
+        );
+    }
+    let destination_is_evm = route.destination_network.starts_with("eip155:");
+    if !destination_is_evm && !route.destination_network.starts_with("near:") {
+        bail!("the destination network must be a supported near or eip155 network");
+    }
+    let destination_asset = if destination_is_evm {
+        route.destination_asset.to_ascii_lowercase()
+    } else {
+        route.destination_asset.to_owned()
+    };
+    if asset_id(route.destination_network, &destination_asset).is_none() {
+        bail!(
+            "destination_asset must be the canonical Circle USDC of a destination network \
+             this build routes to"
+        );
+    }
+    if destination_is_evm {
+        if !is_evm_address(route.recipient) {
+            bail!(
+                "recipient must be a 0x EVM address for {}",
+                route.destination_network
+            );
+        }
+    } else {
+        AccountId::from_str(route.recipient).context("parse recipient account")?;
     }
     Ok(())
 }

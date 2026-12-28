@@ -17,6 +17,9 @@ use super::{
     StoreError, TerminalJournalEntry, embedded_migrator,
 };
 use crate::config::ChainKind;
+use crate::near_intents::engine::{
+    Claim as Consumption, ClaimOutcome as ConsumptionOutcome, DestinationRoute,
+};
 use crate::store::EvmPreparedJournalEntry;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -684,7 +687,7 @@ async fn schema_and_active_client_policy_gate_database_readiness() -> TestResult
     assert!(
         !database
             .store
-            .operationally_ready("near:testnet", "usdc.fakes.testnet")
+            .operationally_ready("near:testnet", "usdc.fakes.testnet", false)
             .await?
     );
 
@@ -692,7 +695,7 @@ async fn schema_and_active_client_policy_gate_database_readiness() -> TestResult
     assert!(
         !database
             .store
-            .operationally_ready("near:testnet", "usdc.fakes.testnet")
+            .operationally_ready("near:testnet", "usdc.fakes.testnet", false)
             .await?
     );
     database
@@ -707,7 +710,7 @@ async fn schema_and_active_client_policy_gate_database_readiness() -> TestResult
     assert!(
         database
             .store
-            .operationally_ready("near:testnet", "usdc.fakes.testnet")
+            .operationally_ready("near:testnet", "usdc.fakes.testnet", false)
             .await?
     );
 
@@ -734,6 +737,7 @@ async fn eip155_payee_policy_is_address_case_insensitive_but_near_remains_exact(
             .active_clients_have_payee_policy(
                 network,
                 "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+                false,
             )
             .await?
     );
@@ -1699,6 +1703,555 @@ async fn evm_success_requires_depth_and_signer_nonce_is_never_reused() -> TestRe
         .store
         .mark_prepared_evm(&same_nonce_other_network)
         .await?;
+
+    database.cleanup().await
+}
+
+const BASE_MAINNET: &str = "eip155:8453";
+const BASE_USDC_CHECKSUMMED: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const NEAR_MAINNET: &str = "near:mainnet";
+const NEAR_USDC: &str = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+
+fn intents_route(recipient: &str) -> DestinationRoute<'_> {
+    DestinationRoute {
+        origin_network: BASE_MAINNET,
+        origin_asset: BASE_USDC,
+        destination_network: NEAR_MAINNET,
+        destination_asset: NEAR_USDC,
+        recipient,
+    }
+}
+
+async fn database_unix_time(database: &TestDatabase) -> TestResult<u64> {
+    let seconds: i64 = sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
+        .fetch_one(&database.pool)
+        .await?;
+    Ok(u64::try_from(seconds)?)
+}
+
+async fn consumption_count(database: &TestDatabase) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM near_intents_consumptions")
+            .fetch_one(&database.pool)
+            .await?,
+    )
+}
+
+fn consumption<'a>(
+    key: &'a str,
+    client: Uuid,
+    payment_identifier: Option<&'a str>,
+    fingerprint: &'a [u8; 32],
+    response: &'a [u8],
+    credential_expiry: u64,
+) -> Consumption<'a> {
+    Consumption {
+        consumption_key: key,
+        client,
+        payment_identifier,
+        fingerprint,
+        network: BASE_MAINNET,
+        transaction: "0x8ce1a1f4d2b0a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2",
+        response,
+        credential_expiry,
+        retain_until: credential_expiry + 60,
+    }
+}
+
+#[tokio::test]
+async fn near_intents_destination_policy_is_exact_and_canonical() -> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _settlement) = seeded_store(&database).await?;
+    let (other_client, _settlement) = seeded_store(&database).await?;
+    let store = &database.store;
+    let merchant = intents_route("merchant.near");
+
+    assert!(
+        !store
+            .near_intents_destination_allowed(client.id, &merchant)
+            .await?
+    );
+    // The origin asset may be given in checksum casing; it is stored, and
+    // looked up, in the method's canonical lowercase form. Repeating the
+    // grant changes nothing.
+    let checksummed = DestinationRoute {
+        origin_asset: BASE_USDC_CHECKSUMMED,
+        ..merchant
+    };
+    for _ in 0..2 {
+        store
+            .allow_near_intents_destination(client.id, &checksummed)
+            .await?;
+    }
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT asset, recipient FROM near_intents_destinations")
+            .fetch_all(&database.pool)
+            .await?;
+    assert_eq!(
+        stored,
+        vec![(BASE_USDC.to_owned(), "merchant.near".to_owned())]
+    );
+    assert!(
+        store
+            .near_intents_destination_allowed(client.id, &merchant)
+            .await?
+    );
+    assert!(
+        store
+            .near_intents_destination_allowed(client.id, &checksummed)
+            .await?
+    );
+
+    // Every other member is exact: another client, recipient, destination
+    // asset, destination network, or origin network is a different row.
+    assert!(
+        !store
+            .near_intents_destination_allowed(other_client.id, &merchant)
+            .await?
+    );
+    for denied in [
+        intents_route("other.near"),
+        // NEAR account identifiers are exact; nothing folds their case.
+        intents_route("Merchant.near"),
+        DestinationRoute {
+            destination_asset: "usdt.tether-token.near",
+            ..merchant
+        },
+        DestinationRoute {
+            destination_network: "near:testnet",
+            ..merchant
+        },
+        DestinationRoute {
+            origin_network: "eip155:84532",
+            ..merchant
+        },
+    ] {
+        assert!(
+            !store
+                .near_intents_destination_allowed(client.id, &denied)
+                .await?
+        );
+    }
+
+    // A row written by hand in checksum casing would never match a lookup,
+    // so the schema refuses it instead.
+    let by_hand = sqlx::query(
+        "INSERT INTO near_intents_destinations ( \
+            client_id, network, asset, destination_network, destination_asset, recipient \
+         ) VALUES ($1, $2, $3, $4, $5, 'by-hand.near')",
+    )
+    .bind(client.id)
+    .bind(BASE_MAINNET)
+    .bind(BASE_USDC_CHECKSUMMED)
+    .bind(NEAR_MAINNET)
+    .bind(NEAR_USDC)
+    .execute(&database.pool)
+    .await;
+    assert!(by_hand.is_err());
+
+    database.cleanup().await
+}
+
+#[tokio::test]
+async fn near_intents_destination_rows_count_as_policy_only_when_the_method_is_enabled()
+-> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _settlement) = seeded_store(&database).await?;
+    let store = &database.store;
+    store
+        .allow_near_intents_destination(client.id, &intents_route("merchant.near"))
+        .await?;
+
+    // The client holds no payee row. With the method off it can settle
+    // nothing, and readiness keeps saying so.
+    assert!(
+        !store
+            .active_clients_have_payee_policy(BASE_MAINNET, BASE_USDC_CHECKSUMMED, false)
+            .await?
+    );
+    assert!(
+        store
+            .active_clients_have_payee_policy(BASE_MAINNET, BASE_USDC_CHECKSUMMED, true)
+            .await?
+    );
+    assert!(
+        store
+            .operationally_ready(BASE_MAINNET, BASE_USDC, true)
+            .await?
+    );
+    // A destination row for this origin says nothing about another network.
+    assert!(
+        !store
+            .active_clients_have_payee_policy("eip155:84532", BASE_USDC, true)
+            .await?
+    );
+    assert!(
+        !store
+            .active_clients_have_payee_policy(NEAR_MAINNET, NEAR_USDC, true)
+            .await?
+    );
+
+    // A second active client without any row makes the instance unready
+    // again, exactly as it does for payee policy.
+    let (_bare_client, _settlement) = seeded_store(&database).await?;
+    assert!(
+        !store
+            .active_clients_have_payee_policy(BASE_MAINNET, BASE_USDC, true)
+            .await?
+    );
+
+    database.cleanup().await
+}
+
+#[tokio::test]
+async fn an_instance_without_near_intents_never_reads_its_tables() -> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _settlement) = seeded_store(&database).await?;
+    let store = &database.store;
+    store
+        .allow_payee(
+            client.id,
+            BASE_MAINNET,
+            BASE_USDC_CHECKSUMMED,
+            "0x1111111111111111111111111111111111111111",
+        )
+        .await?;
+
+    // Dropping the tables stands in for a service role that was granted
+    // nothing on them: a statement that never names a table needs neither
+    // the table nor a privilege on it. Every instance that leaves the method
+    // off must keep its readiness check working in exactly that state.
+    sqlx::query("DROP TABLE near_intents_destinations, near_intents_consumptions")
+        .execute(&database.pool)
+        .await?;
+    assert!(
+        store
+            .active_clients_have_payee_policy(BASE_MAINNET, BASE_USDC, false)
+            .await?
+    );
+    assert!(
+        !store
+            .active_clients_have_payee_policy(NEAR_MAINNET, NEAR_USDC, false)
+            .await?
+    );
+    assert!(
+        store
+            .operationally_ready(BASE_MAINNET, BASE_USDC, false)
+            .await?
+    );
+    // Only an instance that enables the method reads them.
+    assert!(
+        store
+            .active_clients_have_payee_policy(BASE_MAINNET, BASE_USDC, true)
+            .await
+            .is_err()
+    );
+
+    database.cleanup().await
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn near_intents_claim_is_single_use_and_replays_only_the_same_identified_request()
+-> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _settlement) = seeded_store(&database).await?;
+    let (other_client, _settlement) = seeded_store(&database).await?;
+    let store = &database.store;
+    let now = database_unix_time(&database).await?;
+    let open = now + 3600;
+    let key = "eip155:8453:0x76b4c56085ed136a8744d52bde96a6e8e4b1b3c1";
+    let identifier = "payment_intents_000000000001";
+    let fingerprint = [0x41_u8; 32];
+    let receipt = br#"{"success":true,"transaction":"0x8c"}"#;
+
+    let first = consumption(
+        key,
+        client.id,
+        Some(identifier),
+        &fingerprint,
+        receipt,
+        open,
+    );
+    assert_eq!(
+        store.claim_near_intents(&first).await?,
+        ConsumptionOutcome::Claimed
+    );
+    let row = sqlx::query(
+        "SELECT api_client_id, payment_identifier, request_fingerprint, network, \
+                origin_transaction, response_bytes, \
+                extract(epoch FROM credential_expires_at)::bigint AS credential_expiry, \
+                extract(epoch FROM retain_until)::bigint AS retain_until \
+         FROM near_intents_consumptions WHERE consumption_key = $1",
+    )
+    .bind(key)
+    .fetch_one(&database.pool)
+    .await?;
+    assert_eq!(row.try_get::<Uuid, _>("api_client_id")?, client.id);
+    assert_eq!(
+        row.try_get::<Option<String>, _>("payment_identifier")?
+            .as_deref(),
+        Some(identifier)
+    );
+    assert_eq!(
+        row.try_get::<Vec<u8>, _>("request_fingerprint")?,
+        fingerprint.to_vec()
+    );
+    assert_eq!(row.try_get::<String, _>("network")?, BASE_MAINNET);
+    assert_eq!(
+        row.try_get::<String, _>("origin_transaction")?,
+        first.transaction
+    );
+    assert_eq!(
+        row.try_get::<Vec<u8>, _>("response_bytes")?,
+        receipt.to_vec()
+    );
+    assert_eq!(
+        u64::try_from(row.try_get::<i64, _>("credential_expiry")?)?,
+        open
+    );
+    assert_eq!(
+        u64::try_from(row.try_get::<i64, _>("retain_until")?)?,
+        open + 60
+    );
+
+    // The same client repeating the same identified request gets the stored
+    // receipt back, not a second settlement. The receipt of a later attempt
+    // is never stored over the first.
+    let repeated = consumption(
+        key,
+        client.id,
+        Some(identifier),
+        &fingerprint,
+        br#"{"success":true,"transaction":"other"}"#,
+        open,
+    );
+    assert_eq!(
+        store.claim_near_intents(&repeated).await?,
+        ConsumptionOutcome::Replay(receipt.to_vec())
+    );
+    let stored = store
+        .near_intents_receipt(client.id, identifier)
+        .await?
+        .ok_or_else(|| std::io::Error::other("stored receipt disappeared"))?;
+    assert_eq!(stored.fingerprint, fingerprint);
+    assert_eq!(stored.response, receipt.to_vec());
+    // Identifiers are scoped to the API client that used them.
+    assert!(
+        store
+            .near_intents_receipt(other_client.id, identifier)
+            .await?
+            .is_none()
+    );
+
+    // Anything else presenting the redeemed instrument is a duplicate: a
+    // different request, no identifier, another identifier, another client.
+    let other_fingerprint = [0x42_u8; 32];
+    let other_identifier = "payment_intents_000000000002";
+    for duplicate in [
+        consumption(
+            key,
+            client.id,
+            Some(identifier),
+            &other_fingerprint,
+            receipt,
+            open,
+        ),
+        consumption(key, client.id, None, &fingerprint, receipt, open),
+        consumption(
+            key,
+            client.id,
+            Some(other_identifier),
+            &fingerprint,
+            receipt,
+            open,
+        ),
+        consumption(
+            key,
+            other_client.id,
+            Some(identifier),
+            &fingerprint,
+            receipt,
+            open,
+        ),
+    ] {
+        assert_eq!(
+            store.claim_near_intents(&duplicate).await?,
+            ConsumptionOutcome::Duplicate
+        );
+    }
+
+    // One identifier names one settlement per client: reusing it for another
+    // instrument is a conflict, and another client may use the same value.
+    let other_key = "eip155:8453:0x1111111111111111111111111111111111111111";
+    let reused = consumption(
+        other_key,
+        client.id,
+        Some(identifier),
+        &other_fingerprint,
+        receipt,
+        open,
+    );
+    assert_eq!(
+        store.claim_near_intents(&reused).await?,
+        ConsumptionOutcome::IdentifierConflict
+    );
+    let other_owner = consumption(
+        other_key,
+        other_client.id,
+        Some(identifier),
+        &other_fingerprint,
+        receipt,
+        open,
+    );
+    assert_eq!(
+        store.claim_near_intents(&other_owner).await?,
+        ConsumptionOutcome::Claimed
+    );
+    assert_eq!(consumption_count(&database).await?, 2);
+
+    // The window is enforced by the database's own clock inside the claim:
+    // a credential that has expired redeems nothing and records nothing.
+    let expired_key = "eip155:8453:0x2222222222222222222222222222222222222222";
+    let expired = consumption(
+        expired_key,
+        client.id,
+        None,
+        &fingerprint,
+        receipt,
+        now - 10,
+    );
+    assert_eq!(
+        store.claim_near_intents(&expired).await?,
+        ConsumptionOutcome::Expired
+    );
+    assert_eq!(consumption_count(&database).await?, 2);
+    // A redeemed instrument stays a duplicate after its credential expires.
+    let late = consumption(key, client.id, None, &fingerprint, receipt, now - 10);
+    assert_eq!(
+        store.claim_near_intents(&late).await?,
+        ConsumptionOutcome::Duplicate
+    );
+    // ... and the identified request that redeemed it still gets its receipt.
+    let late_repeat = consumption(
+        key,
+        client.id,
+        Some(identifier),
+        &fingerprint,
+        receipt,
+        now - 10,
+    );
+    assert_eq!(
+        store.claim_near_intents(&late_repeat).await?,
+        ConsumptionOutcome::Replay(receipt.to_vec())
+    );
+    // A key that is not `<network>:<instrument>` is refused by the schema.
+    let malformed = consumption(
+        "near:mainnet:deposit",
+        client.id,
+        None,
+        &fingerprint,
+        receipt,
+        open,
+    );
+    assert!(matches!(
+        store.claim_near_intents(&malformed).await,
+        Err(StoreError::Database(_))
+    ));
+    assert_eq!(consumption_count(&database).await?, 2);
+
+    database.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_hundred_concurrent_near_intents_claims_redeem_an_instrument_once() -> TestResult {
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let (client, _settlement) = seeded_store(&database).await?;
+    let open = database_unix_time(&database).await? + 3600;
+    let concurrency = 200;
+    // Half the presentations are the same identified request (a retry
+    // storm); the other half carry no identifier (a leaked payload).
+    let key = "eip155:8453:0x76b4c56085ed136a8744d52bde96a6e8e4b1b3c1";
+    let identifier = "payment_intents_concurrent_01";
+    let fingerprint = [0x51_u8; 32];
+    let barrier = Arc::new(Barrier::new(concurrency + 1));
+    let mut tasks = Vec::with_capacity(concurrency);
+    for index in 0..concurrency {
+        let store = database.store.clone();
+        let barrier = Arc::clone(&barrier);
+        let client = client.id;
+        tasks.push(tokio::spawn(async move {
+            let response = format!(r#"{{"success":true,"attempt":{index}}}"#);
+            let claim = consumption(
+                key,
+                client,
+                (index % 2 == 0).then_some(identifier),
+                &fingerprint,
+                response.as_bytes(),
+                open,
+            );
+            barrier.wait().await;
+            store
+                .claim_near_intents(&claim)
+                .await
+                .map(|outcome| (index, outcome))
+        }));
+    }
+    barrier.wait().await;
+
+    let mut claimed = Vec::new();
+    let mut replayed = Vec::new();
+    let mut duplicates = 0;
+    for task in tasks {
+        match task.await?? {
+            (index, ConsumptionOutcome::Claimed) => claimed.push(index),
+            (_, ConsumptionOutcome::Replay(response)) => replayed.push(response),
+            (_, ConsumptionOutcome::Duplicate) => duplicates += 1,
+            (_, other) => {
+                return Err(std::io::Error::other(format!(
+                    "unexpected concurrent claim outcome: {other:?}"
+                ))
+                .into());
+            }
+        }
+    }
+
+    // Exactly one presentation redeemed the instrument.
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed.len() + replayed.len() + duplicates, concurrency);
+    assert_eq!(consumption_count(&database).await?, 1);
+    let winner = claimed[0];
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT response_bytes FROM near_intents_consumptions")
+            .fetch_one(&database.pool)
+            .await?;
+    assert_eq!(
+        stored,
+        format!(r#"{{"success":true,"attempt":{winner}}}"#).into_bytes()
+    );
+    if winner % 2 == 0 {
+        // An identified request won: every other identified presentation
+        // replays the winner's receipt, and the unidentified ones are
+        // duplicates.
+        assert_eq!(replayed.len(), concurrency / 2 - 1);
+        assert_eq!(duplicates, concurrency / 2);
+    } else {
+        // An unidentified presentation won: nothing can be replayed.
+        assert_eq!(replayed.len(), 0);
+        assert_eq!(duplicates, concurrency - 1);
+    }
+    assert!(replayed.iter().all(|response| *response == stored));
 
     database.cleanup().await
 }

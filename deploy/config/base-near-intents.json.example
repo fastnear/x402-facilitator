@@ -1,0 +1,61 @@
+{
+  "environment": "mainnet",
+  "chain_kind": "eip155",
+  "network": "eip155:8453",
+  "bind_address": "127.0.0.1:8405",
+  "primary_rpc_url": "https://base-mainnet.public.blastapi.io",
+  "backup_rpc_url": "https://base.drpc.org",
+  "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+  "asset_symbol": "USDC",
+  "minimum_amount": "1000",
+  "relayer_account_id": "0xYOUR_SECP256K1_SIGNER_ADDRESS",
+  "max_inner_gas": 0,
+  "database_max_connections": 10,
+  "request_limits": {
+    "body_bytes": 65536,
+    "verify_per_minute": 60,
+    "settle_per_minute": 10,
+    "verify_timeout_seconds": 15,
+    "settle_timeout_seconds": 60,
+    "max_concurrent_verify": 64
+  },
+  "sponsorship": {
+    "global_daily_yocto_near": "10000000000000000",
+    "default_client_daily_yocto_near": "5000000000000000",
+    "reservation_yocto_near": "200000000000000",
+    "balance_warning_yocto_near": "5000000000000000",
+    "balance_hard_stop_yocto_near": "2000000000000000"
+  },
+  "payment_identifier": {
+    "required": false,
+    "min_length": 16,
+    "max_length": 128
+  },
+  "accept_v1": true,
+  "eip155": {
+    "chain_id": 8453,
+    "required_confirmations": 2,
+    "gas_limit": 120000,
+    "max_fee_per_gas_wei": "1000000000"
+  },
+  "near_intents": {
+    "api_base_url": "https://1click.chaindefuser.com",
+    "quote_signing_public_key": "ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc",
+    "destinations": [
+      {
+        "network": "near:mainnet",
+        "asset": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1"
+      }
+    ],
+    "slippage_tolerance_bps": {
+      "min": 10,
+      "max": 300,
+      "default": 100
+    },
+    "min_deposit_window_seconds": 60,
+    "max_deposit_window_seconds": 3600,
+    "token_grace_seconds": 86400,
+    "quotes_per_minute": 10,
+    "request_timeout_seconds": 10
+  }
+}

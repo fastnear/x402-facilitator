@@ -1,0 +1,200 @@
+{
+  "description": "Signed 1Click quote responses and token entries used only by unit tests. No entry is a credential: each holds public keys, signatures over public quote data, and public or placeholder addresses.",
+  "sdkVectors": {
+    "source": "https://github.com/defuse-protocol/one-click-sdk-typescript/blob/ae8b24e064785c8cba8081263e03e52fed4de089/src/__tests__/quote-signature.test.ts",
+    "license": "ISC License. Copyright (c) 2025, NEAR Foundation. Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies. THE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.",
+    "publicKey": "ed25519:5J5tkaxyPoR3Q9S8LXfo5bWnXK5Z2bctJ4mB9gENh7co",
+    "nonDry": {
+      "correlationId": "d4f1b110-46cc-4682-aa3f-44d81ffe4b80",
+      "timestamp": "2026-06-23T17:10:41.104Z",
+      "signature": "ed25519:53wcpim7FDNLbBHVezUpakthWq2TR9Lag3PwW3e8Cxmz4bFEodcc4rui5BiVHRRaHocYE9URVapzJD8JxLNDs8K9",
+      "quoteRequest": {
+        "dry": false,
+        "depositMode": "SIMPLE",
+        "swapType": "EXACT_INPUT",
+        "slippageTolerance": 100,
+        "originAsset": "1cs_v1:btc:native:coin",
+        "depositType": "ORIGIN_CHAIN",
+        "destinationAsset": "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.stft.near",
+        "amount": "10000",
+        "refundTo": "bc1q6mte80265ghwq4vsrpm9lnaz46uvdreu9z8wly",
+        "refundType": "ORIGIN_CHAIN",
+        "recipient": "0xcac3C41676deF4FE375E57118f3eB83A99105577",
+        "recipientType": "DESTINATION_CHAIN",
+        "deadline": "2026-06-23T19:00:00.000Z",
+        "confidentiality": "public",
+        "quoteWaitingTimeMs": 0,
+        "appFees": [
+          {
+            "recipient": "5880ad2b362620fadf759cbceb1cd5737ce8c6ed7fb8e9942881e6731f9247dd",
+            "fee": 10
+          }
+        ]
+      },
+      "quote": {
+        "amountIn": "10000",
+        "amountInFormatted": "0.0001",
+        "amountInUsd": "6.237600000000",
+        "minAmountIn": "10000",
+        "amountOut": "5931560",
+        "amountOutFormatted": "5.93156",
+        "amountOutUsd": "5.925171709880",
+        "minAmountOut": "5872244",
+        "timeEstimate": 812,
+        "refundFee": "1900",
+        "withdrawFee": "300000",
+        "deadline": "2026-06-26T19:00:00.000Z",
+        "timeWhenInactive": "2026-06-26T19:00:00.000Z",
+        "depositAddress": "bc1q873cxltdc560dth6tpwqpehq9uvhxxcdgwnmnw"
+      }
+    },
+    "dry": {
+      "correlationId": "7d6d78f0-601f-4022-9735-854a22ed9dcb",
+      "timestamp": "2026-06-23T17:10:55.616Z",
+      "signature": "ed25519:3yVRcYGXRVj2YqrUng4Ne2yiWgh9YQfer46KW6sXiWzoyRHgsifwDp1HSZW7VLRTdKXoMgxJce22LQ9dcoihyfu5",
+      "quoteRequest": {
+        "dry": true,
+        "depositMode": "SIMPLE",
+        "swapType": "EXACT_INPUT",
+        "slippageTolerance": 100,
+        "originAsset": "1cs_v1:btc:native:coin",
+        "depositType": "ORIGIN_CHAIN",
+        "destinationAsset": "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.stft.near",
+        "amount": "10000",
+        "refundTo": "bc1q6mte80265ghwq4vsrpm9lnaz46uvdreu9z8wly",
+        "refundType": "ORIGIN_CHAIN",
+        "recipient": "0xcac3C41676deF4FE375E57118f3eB83A99105577",
+        "recipientType": "DESTINATION_CHAIN",
+        "deadline": "2026-06-23T19:00:00.000Z",
+        "confidentiality": "public",
+        "quoteWaitingTimeMs": 0,
+        "appFees": [
+          {
+            "recipient": "5880ad2b362620fadf759cbceb1cd5737ce8c6ed7fb8e9942881e6731f9247dd",
+            "fee": 10
+          }
+        ]
+      },
+      "quote": {
+        "amountIn": "10000",
+        "amountInFormatted": "0.0001",
+        "amountInUsd": "6.237600000000",
+        "minAmountIn": "10000",
+        "amountOut": "5935024",
+        "amountOutFormatted": "5.935024",
+        "amountOutUsd": "5.928631979152",
+        "minAmountOut": "5875673",
+        "timeEstimate": 812,
+        "refundFee": "1900",
+        "withdrawFee": "300000"
+      }
+    },
+    "statusShaped": {
+      "correlationId": "a60bbb06-4609-4976-873a-1f2f72c080e4",
+      "timestamp": "2026-06-23T17:10:41.104Z",
+      "signature": "ed25519:53wcpim7FDNLbBHVezUpakthWq2TR9Lag3PwW3e8Cxmz4bFEodcc4rui5BiVHRRaHocYE9URVapzJD8JxLNDs8K9",
+      "quoteRequest": {
+        "dry": false,
+        "swapType": "EXACT_INPUT",
+        "depositMode": "SIMPLE",
+        "slippageTolerance": 100,
+        "originAsset": "1cs_v1:btc:native:coin",
+        "depositType": "ORIGIN_CHAIN",
+        "destinationAsset": "nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.stft.near",
+        "amount": "10000",
+        "refundTo": "bc1q6mte80265ghwq4vsrpm9lnaz46uvdreu9z8wly",
+        "refundType": "ORIGIN_CHAIN",
+        "recipient": "0xcac3C41676deF4FE375E57118f3eB83A99105577",
+        "recipientType": "DESTINATION_CHAIN",
+        "deadline": "2026-06-23T19:00:00.000Z",
+        "appFees": [
+          {
+            "recipient": "5880ad2b362620fadf759cbceb1cd5737ce8c6ed7fb8e9942881e6731f9247dd",
+            "fee": 10
+          }
+        ],
+        "virtualChainRecipient": null,
+        "virtualChainRefundRecipient": null,
+        "referral": null,
+        "confidentiality": "public"
+      },
+      "quote": {
+        "amountIn": "10000",
+        "amountInFormatted": "0.0001",
+        "amountInUsd": "6.237600000000",
+        "minAmountIn": "10000",
+        "amountOut": "5931560",
+        "amountOutFormatted": "5.93156",
+        "amountOutUsd": "5.925171709880",
+        "minAmountOut": "5872244",
+        "timeWhenInactive": "2026-06-26T19:00:00.000Z",
+        "depositAddress": "bc1q873cxltdc560dth6tpwqpehq9uvhxxcdgwnmnw",
+        "deadline": "2026-06-26T19:00:00.000Z",
+        "timeEstimate": 812,
+        "refundFee": "1900",
+        "withdrawFee": "300000"
+      }
+    }
+  },
+  "liveDryQuote": {
+    "source": "POST https://1click.chaindefuser.com/v0/quote with dry: true, captured 2026-12-28. A dry quote allocates no deposit address. refundTo is the address of the well-known secp256k1 private key 1 and recipient is the all-zero implicit NEAR account; neither belongs to anyone.",
+    "publicKey": "ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc",
+    "publicKeySource": "ONE_CLICK_MANAGER_PUB_KEY in https://github.com/defuse-protocol/one-click-sdk-typescript/blob/ae8b24e064785c8cba8081263e03e52fed4de089/src/quote-signature.ts",
+    "response": {
+      "quote": {
+        "amountIn": "1005333",
+        "amountInFormatted": "1.005333",
+        "amountInUsd": "1.005019336104",
+        "minAmountIn": "1000306",
+        "amountOut": "1000000",
+        "amountOutFormatted": "1.0",
+        "amountOutUsd": "0.999688000000",
+        "minAmountOut": "1000000",
+        "timeEstimate": 37,
+        "refundFee": "2400",
+        "withdrawFee": "0"
+      },
+      "quoteRequest": {
+        "dry": true,
+        "depositMode": "SIMPLE",
+        "swapType": "EXACT_OUTPUT",
+        "slippageTolerance": 50,
+        "originAsset": "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
+        "depositType": "ORIGIN_CHAIN",
+        "destinationAsset": "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "amount": "1000000",
+        "refundTo": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+        "refundType": "ORIGIN_CHAIN",
+        "recipient": "0000000000000000000000000000000000000000000000000000000000000000",
+        "recipientType": "DESTINATION_CHAIN",
+        "deadline": "2026-12-28T18:52:01.000Z",
+        "confidentiality": "public",
+        "quoteWaitingTimeMs": 0,
+        "insured": false,
+        "appFees": []
+      },
+      "signature": "ed25519:vd891Vta2AeHZBz1TzyogYSma1GAgkssjjdt8Q8nmsrWp9CzRs6nrq6UHpmHWbifdYuFeUs7YhmTrNvJzSbpecJ",
+      "timestamp": "2026-12-28T18:42:01.582Z",
+      "correlationId": "798d87a4-d41d-455b-a9b7-1fc2bdeb4007"
+    }
+  },
+  "tokens": {
+    "source": "GET https://1click.chaindefuser.com/v0/tokens, captured 2026-12-28; the two entries the asset table pins, without their price fields.",
+    "entries": [
+      {
+        "assetId": "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "decimals": 6,
+        "blockchain": "near",
+        "symbol": "USDC",
+        "contractAddress": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1"
+      },
+      {
+        "assetId": "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
+        "decimals": 6,
+        "blockchain": "base",
+        "symbol": "USDC",
+        "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    ]
+  }
+}

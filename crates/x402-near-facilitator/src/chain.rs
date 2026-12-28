@@ -18,6 +18,7 @@ use x402_chain_eip155_provider::provider::{
     EvmChainProvider, EvmHead, EvmHeadSnapshotFailure, EvmReconcileStatus, EvmTerminalOutcome,
     EvmVerifiedPayment, EvmVerifyRejection,
 };
+use x402_chain_eip155_provider::transfer_proof::{TransferProofQuery, TransferProofStatus};
 use x402_chain_near::{
     NearChainProvider, NearRpcError, NearRpcReadinessFailure, PreparedTransaction as NearPrepared,
     RelayerHead, TransactionLookup, VerificationFailure as NearVerificationFailure,
@@ -25,6 +26,8 @@ use x402_chain_near::{
     validate_final_outcome_identity,
 };
 use x402_types::proto;
+
+use crate::near_intents::engine::{OriginReader, OriginTransfer, OriginUnavailable};
 
 /// The settlement provider for the environment's chain. A closed enum (rather
 /// than `dyn`) so the engine can hold one `Arc<ChainProvider>` and dispatch
@@ -644,6 +647,45 @@ impl ChainProvider {
                 let _ = provider.broadcast_raw(submit_bytes).await;
                 BroadcastOutcome::Pending
             }
+        }
+    }
+}
+
+/// Origin-network evidence for the client-submitted `transaction-proof`
+/// method. The facilitator submits nothing here: it reads the client's own
+/// transfer with the same two independent readers and the same confirmation
+/// depth that make a facilitator-submitted settlement terminal.
+///
+/// Upstream defines the `transaction-proof` binding for EVM networks only, and
+/// configuration never enables the method on a NEAR instance, so the NEAR arm
+/// reports unavailability rather than inventing a binding.
+impl OriginReader for ChainProvider {
+    async fn observe_transfer(
+        &self,
+        transaction: &str,
+        pay_to: &str,
+        minimum_value: u128,
+    ) -> Result<OriginTransfer, OriginUnavailable> {
+        let Self::Evm(provider) = self else {
+            return Err(OriginUnavailable);
+        };
+        // The request parser already accepted both values in this form; a
+        // value that does not parse here is not something to guess about.
+        let Some(query) = TransferProofQuery::from_wire(transaction, pay_to, minimum_value) else {
+            return Err(OriginUnavailable);
+        };
+        match provider.observe_transfer(&query).await {
+            Ok(TransferProofStatus::NotFound) => Ok(OriginTransfer::NotFound),
+            Ok(TransferProofStatus::Pending) => Ok(OriginTransfer::Pending),
+            Ok(TransferProofStatus::Reverted) => Ok(OriginTransfer::Reverted),
+            Ok(TransferProofStatus::NoMatchingTransfer) => Ok(OriginTransfer::NoMatchingTransfer),
+            Ok(TransferProofStatus::InsufficientValue) => Ok(OriginTransfer::InsufficientValue),
+            Ok(TransferProofStatus::Confirmed(transfer)) => Ok(OriginTransfer::Confirmed {
+                payer: transfer.payer.to_string(),
+            }),
+            // An endpoint failure, a malformed receipt, or readers that
+            // disagree: indeterminate, never a rejection of the payment.
+            Err(_) => Err(OriginUnavailable),
         }
     }
 }

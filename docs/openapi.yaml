@@ -26,6 +26,15 @@ info:
     canonical v2 before policy, verification, fingerprinting, or settlement.
     NEAR instances never accept or advertise v1.
 
+    A Base mainnet instance may enable the off-by-default `near-intents`
+    asset delivery method. The payer submits their own USDC transfer to a
+    single-use deposit address and the merchant receives Circle USDC on NEAR.
+    It uses the client-submitted `transaction-proof` transfer method in
+    `instrument` binding mode with the `upfront` payment flow, in x402 v2
+    only. Both of its payloads go to `POST /settle`; `POST /verify` never
+    serves it. An instance that has not enabled it answers
+    `unsupported_asset_transfer_method`.
+
     Expected payment rejection is an HTTP 200 protocol response. Malformed
     transport, authentication, policy quota, identifier conflict, and
     unavailable or indeterminate infrastructure use HTTP errors.
@@ -168,6 +177,8 @@ paths:
           description: |
             A v2-only instance returns one kind. An EVM instance with
             `accept_v1` returns the canonical v2 kind and its legacy v1 alias.
+            An instance that enables `near-intents` adds `extra` to the v2
+            kind only.
           content:
             application/json:
               schema:
@@ -182,6 +193,11 @@ paths:
       description: |
         Authentication occurs before body parsing. The legacy request branch is
         accepted only on an EVM instance whose operator enabled `accept_v1`.
+
+        A `near-intents` request is never verified here. The payer has already
+        paid when a transfer payload exists, so the answer is `isValid: false`
+        with `unsupported_asset_transfer_method`; send both payloads of the
+        method to `POST /settle`.
       security:
         - ApiKey: []
         - Bearer: []
@@ -222,6 +238,24 @@ paths:
         receipt to finish with SuccessValue. EVM terminal success requires the
         configured confirmation depth; a mined-then-missing transaction returns
         to nonterminal reconciliation.
+
+        On an instance that enables `near-intents`, this route also serves
+        that method's two payloads, and for them the facilitator signs,
+        sponsors, and broadcasts nothing:
+
+        - A quote payload returns `success: false` with
+          `errorReason: requirements_unresolved` and the quote in `extra`.
+          This is not a receipt. Quotes are limited per API client.
+        - A transfer payload is settled from evidence: the payer's own
+          transfer at the confirmation depth on both RPC readers, then the
+          delivery status NEAR Intents reports. Until both are final the
+          answer is `success: false` with `errorReason: settlement_pending`
+          and nothing is recorded; retry with the same quoted entry. A
+          delivered payment is claimed once per deposit address and returns
+          `success: true` for the payer's own transaction.
+
+        Each call makes one pass over the evidence. A repeated payment
+        identifier with the same request returns the stored receipt.
       security:
         - ApiKey: []
         - Bearer: []
@@ -346,7 +380,9 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     RateOrBudgetLimit:
-      description: API-client request rate or sponsorship budget is exhausted
+      description: |
+        API-client request rate, sponsorship budget, or near-intents quote
+        rate is exhausted
       headers:
         Retry-After:
           $ref: "#/components/headers/RetryAfter"
@@ -356,8 +392,9 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     Unavailable:
       description: |
-        Database, leadership, startup reconciliation, RPC, signer, or
-        indeterminate chain evidence prevents a safe answer
+        Database, leadership, startup reconciliation, RPC, signer, the
+        NEAR Intents service, or indeterminate chain or delivery evidence
+        prevents a safe answer
       headers:
         Retry-After:
           $ref: "#/components/headers/RetryAfter"
@@ -844,6 +881,255 @@ components:
           $ref: "#/components/schemas/EvmPaymentPayloadV2"
         paymentRequirements:
           $ref: "#/components/schemas/EvmPaymentRequirements"
+    NearIntentsDestination:
+      type: object
+      description: What the merchant receives, from the resource server's own configuration
+      required: [network, asset, amount, recipient]
+      additionalProperties: false
+      properties:
+        network:
+          type: string
+          const: "near:mainnet"
+        asset:
+          type: string
+          minLength: 1
+          description: Canonical Circle USDC on the destination network
+        amount:
+          $ref: "#/components/schemas/DecimalAtomicAmount"
+          description: Exact positive amount delivered, at least the instance minimum
+        recipient:
+          type: string
+          minLength: 1
+          description: Merchant account on the destination network, allowed by an exact policy row
+    NearIntentsUnquotedExtra:
+      type: object
+      description: |
+        Method fields of an unquoted entry. The three request-binding members
+        are all present or all absent. Members this method does not define
+        are ignored.
+      required: [assetTransferMethod, bindingMode, assetDeliveryMethod, paymentFlow, destination]
+      additionalProperties: true
+      properties:
+        assetTransferMethod:
+          type: string
+          const: transaction-proof
+        bindingMode:
+          type: string
+          const: instrument
+        assetDeliveryMethod:
+          type: string
+          const: near-intents
+        paymentFlow:
+          type: string
+          const: upfront
+        destination:
+          $ref: "#/components/schemas/NearIntentsDestination"
+        requestBindingProfile:
+          type: string
+          enum: ["http:1", "mcp:1"]
+        requestBindingParams:
+          type: object
+          additionalProperties: true
+        requestHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+    NearIntentsQuotedExtra:
+      description: An unquoted entry's method fields plus the quote's credential
+      allOf:
+        - $ref: "#/components/schemas/NearIntentsUnquotedExtra"
+        - type: object
+          required: [refundDeadline, operationToken]
+          properties:
+            refundDeadline:
+              type: string
+              format: date-time
+              description: Deposit cutoff the facilitator sent to NEAR Intents
+            operationToken:
+              type: string
+              minLength: 1
+              description: |
+                Bearer credential minted by this facilitator for exactly this
+                deposit address, amount, resource, and destination
+    NearIntentsUnquotedRequirements:
+      type: object
+      description: |
+        The resource server's own entry. It is `paymentRequirements` on both
+        rounds and `accepted` on the quote round.
+      required: [scheme, network, asset, amount, payTo, maxTimeoutSeconds, extra]
+      additionalProperties: false
+      properties:
+        scheme:
+          type: string
+          const: exact
+        network:
+          type: string
+          const: "eip155:8453"
+        asset:
+          $ref: "#/components/schemas/EvmAddress"
+        amount:
+          $ref: "#/components/schemas/DecimalAtomicAmount"
+          description: Indicative origin amount; the quote resolves it
+        payTo:
+          type: string
+          const: "x402:unresolved"
+        maxTimeoutSeconds:
+          type: integer
+          minimum: 1
+          description: Deposit window, within the range the instance quotes
+        extra:
+          $ref: "#/components/schemas/NearIntentsUnquotedExtra"
+    NearIntentsQuotedRequirements:
+      type: object
+      description: The unquoted entry with the quote applied; `accepted` on the transfer round
+      required: [scheme, network, asset, amount, payTo, maxTimeoutSeconds, extra]
+      additionalProperties: false
+      properties:
+        scheme:
+          type: string
+          const: exact
+        network:
+          type: string
+          const: "eip155:8453"
+        asset:
+          $ref: "#/components/schemas/EvmAddress"
+        amount:
+          $ref: "#/components/schemas/DecimalAtomicAmount"
+          description: The quoted amount the payer must transfer
+        payTo:
+          $ref: "#/components/schemas/EvmAddress"
+          description: The single-use deposit address
+        maxTimeoutSeconds:
+          type: integer
+          minimum: 1
+        extra:
+          $ref: "#/components/schemas/NearIntentsQuotedExtra"
+    NearIntentsQuotePayload:
+      type: object
+      required: [type, refundTo]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          const: quote
+        refundTo:
+          $ref: "#/components/schemas/EvmAddress"
+          description: |
+            Origin-network address refunds go to. A mixed-case value must
+            carry a valid EIP-55 checksum.
+        slippageTolerance:
+          type: integer
+          minimum: 0
+          description: Basis points; clamped into the advertised range
+    NearIntentsTransferPayload:
+      type: object
+      required: [transactionId]
+      additionalProperties: false
+      properties:
+        transactionId:
+          $ref: "#/components/schemas/Bytes32"
+          description: The payer's own transfer to the deposit address
+    NearIntentsQuoteRequestV2:
+      type: object
+      required: [x402Version, paymentPayload, paymentRequirements]
+      additionalProperties: false
+      properties:
+        x402Version:
+          type: integer
+          const: 2
+        paymentPayload:
+          type: object
+          required: [x402Version, resource, accepted, payload]
+          additionalProperties: false
+          properties:
+            x402Version:
+              type: integer
+              const: 2
+            resource:
+              $ref: "#/components/schemas/ResourceInfo"
+              description: Required by this method; the quote is bound to its `url`
+            accepted:
+              $ref: "#/components/schemas/NearIntentsUnquotedRequirements"
+            payload:
+              $ref: "#/components/schemas/NearIntentsQuotePayload"
+            extensions:
+              $ref: "#/components/schemas/PaymentExtensions"
+        paymentRequirements:
+          $ref: "#/components/schemas/NearIntentsUnquotedRequirements"
+    NearIntentsTransferRequestV2:
+      type: object
+      required: [x402Version, paymentPayload, paymentRequirements]
+      additionalProperties: false
+      properties:
+        x402Version:
+          type: integer
+          const: 2
+        paymentPayload:
+          type: object
+          required: [x402Version, resource, accepted, payload]
+          additionalProperties: false
+          properties:
+            x402Version:
+              type: integer
+              const: 2
+            resource:
+              $ref: "#/components/schemas/ResourceInfo"
+              description: Required by this method; the quote is bound to its `url`
+            accepted:
+              $ref: "#/components/schemas/NearIntentsQuotedRequirements"
+            payload:
+              $ref: "#/components/schemas/NearIntentsTransferPayload"
+            extensions:
+              $ref: "#/components/schemas/PaymentExtensions"
+        paymentRequirements:
+          $ref: "#/components/schemas/NearIntentsUnquotedRequirements"
+    NearIntentsSettleExtra:
+      description: The `extra` of a near-intents `/settle` answer, by outcome
+      oneOf:
+        - type: object
+          description: With `requirements_unresolved`; apply it to the unquoted entry
+          required: [depositAddress, amountIn, refundDeadline, operationToken]
+          additionalProperties: false
+          properties:
+            depositAddress:
+              $ref: "#/components/schemas/EvmAddress"
+            amountIn:
+              $ref: "#/components/schemas/DecimalAtomicAmount"
+            refundDeadline:
+              type: string
+              format: date-time
+            operationToken:
+              type: string
+        - type: object
+          description: With `settlement_pending` once the transfer is final and delivery is not
+          required: [status]
+          additionalProperties: false
+          properties:
+            status:
+              type: string
+              enum: [KNOWN_DEPOSIT_TX, PENDING_DEPOSIT, PROCESSING, INCOMPLETE_DEPOSIT]
+        - type: object
+          description: With `invalid_exact_near_intents_payment_failed`
+          required: [status, refundTo]
+          additionalProperties: false
+          properties:
+            status:
+              type: string
+              enum: [REFUNDED, FAILED, KYT_BLOCKED]
+            refundTo:
+              type: string
+              description: The refund address NEAR Intents holds for the deposit
+        - type: object
+          description: With `success` true
+          required: [destinationNetwork, destinationAmount]
+          additionalProperties: false
+          properties:
+            destinationNetwork:
+              type: string
+            destinationTxHash:
+              type: string
+              description: Present when NEAR Intents reports the delivery transaction
+            destinationAmount:
+              $ref: "#/components/schemas/DecimalAtomicAmount"
     LegacyEvmPaymentRequirements:
       type: object
       required:
@@ -915,6 +1201,8 @@ components:
         - $ref: "#/components/schemas/NearFacilitatorRequestV2"
         - $ref: "#/components/schemas/NearUnsupportedFacilitatorRequestV2"
         - $ref: "#/components/schemas/EvmFacilitatorRequestV2"
+        - $ref: "#/components/schemas/NearIntentsQuoteRequestV2"
+        - $ref: "#/components/schemas/NearIntentsTransferRequestV2"
     FacilitatorRequest:
       oneOf:
         - $ref: "#/components/schemas/FacilitatorRequestV2"
@@ -951,9 +1239,19 @@ components:
           type: string
         transaction:
           type: string
-          description: Chain transaction hash, or an empty string before broadcast
+          description: |
+            Chain transaction hash, or an empty string before broadcast. In a
+            near-intents answer it is the payer's own transaction in a
+            `settlement_pending` answer and in a receipt, and empty otherwise.
         network:
           $ref: "#/components/schemas/CanonicalNetwork"
+        amount:
+          $ref: "#/components/schemas/DecimalAtomicAmount"
+          description: |
+            Present only in a near-intents receipt: the quoted origin amount
+            the payer transferred for.
+        extra:
+          $ref: "#/components/schemas/NearIntentsSettleExtra"
         extensions:
           type: object
           additionalProperties: true
@@ -996,6 +1294,11 @@ components:
           $ref: "#/components/schemas/CanonicalNetwork"
         extra:
           type: object
+          description: |
+            Present only when the instance enables `near-intents`:
+            `transaction-proof.bindingModes` is `["instrument"]` and
+            `near-intents.slippageTolerance` carries `min`, `max`, and
+            `default` in basis points.
           additionalProperties: true
     SupportedKindV1:
       type: object

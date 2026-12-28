@@ -15,6 +15,8 @@ use sqlx::{PgPool, Row};
 use url::Url;
 use uuid::Uuid;
 use x402_near_facilitator::auth::digest_api_key;
+use x402_near_facilitator::config::read_secret;
+use x402_near_facilitator::near_intents::token::TokenKey;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -244,6 +246,267 @@ fn generate_relayer_is_create_new_mode_0600_and_never_prints_private_material() 
     Ok(())
 }
 
+#[test]
+fn generate_near_intents_token_key_is_create_new_mode_0600_and_prints_only_its_key_id() -> TestResult
+{
+    let directory = TestDirectory::new("token-key")?;
+    let key_path = directory.path("near-intents-token-key");
+    let generate = |key_id: &str, path: &PathBuf| {
+        run_admin([
+            OsString::from("key"),
+            OsString::from("generate-near-intents-token-key"),
+            OsString::from("--output"),
+            path.as_os_str().to_owned(),
+            OsString::from("--key-id"),
+            OsString::from(key_id),
+        ])
+    };
+    let first = generate("k2026-12", &key_path)?;
+    require_success(&first)?;
+
+    // The file is exactly what the service loads: `<keyId>:<64 hex>` and one
+    // line ending, private to its owner.
+    let material = fs::read_to_string(&key_path)?;
+    let secret_hex = material
+        .strip_prefix("k2026-12:")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .ok_or_else(|| io::Error::other("token key file has an unexpected shape"))?;
+    assert_eq!(secret_hex.len(), 64);
+    assert!(secret_hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(fs::metadata(&key_path)?.permissions().mode() & 0o777, 0o600);
+    let loaded = read_secret(&key_path)?;
+    assert_eq!(TokenKey::parse(loaded.as_str())?.id(), "k2026-12");
+
+    // Only the public key id is printed.
+    let first_stdout = stdout(&first)?;
+    assert_eq!(first_stdout, "key_id=k2026-12\n");
+    assert!(!first_stdout.contains(secret_hex));
+    assert!(!stderr(&first)?.contains(secret_hex));
+
+    // An existing key file is never overwritten.
+    let before = fs::read(&key_path)?;
+    let second = generate("k2027-01", &key_path)?;
+    require_failure(&second)?;
+    assert_eq!(second.stdout, b"");
+    assert_eq!(fs::read(&key_path)?, before);
+
+    // Two keys are never equal, and an unusable key id writes nothing.
+    let other_path = directory.path("near-intents-token-key-next");
+    require_success(&generate("k2027-01", &other_path)?)?;
+    let other = fs::read_to_string(&other_path)?;
+    assert_ne!(
+        other.strip_prefix("k2027-01:"),
+        material.strip_prefix("k2026-12:")
+    );
+    let too_long = "k".repeat(33);
+    for key_id in ["", "has space", "colon:id", "dot.id", too_long.as_str()] {
+        let rejected_path = directory.path("rejected-token-key");
+        let rejected = generate(key_id, &rejected_path)?;
+        require_failure(&rejected)?;
+        assert_eq!(rejected.stdout, b"");
+        assert!(!rejected_path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn admin_cli_allows_only_exact_routable_near_intents_destinations() -> TestResult {
+    const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const NEAR_USDC: &str = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    require_success(&run_admin(database.args(&["migrate"]))?)?;
+
+    let create = |environment: &str| {
+        let mut args = database.args(&["client", "create"]);
+        args.extend([
+            OsString::from("--pepper-file"),
+            database.pepper_file.as_os_str().to_owned(),
+            OsString::from("--environment"),
+            OsString::from(environment),
+            OsString::from("--name"),
+            OsString::from(format!("near-intents-{environment}")),
+        ]);
+        run_admin(args)
+    };
+    let mainnet = create("mainnet")?;
+    require_success(&mainnet)?;
+    let mainnet_stdout = stdout(&mainnet)?;
+    let client_id = Uuid::parse_str(output_field(&mainnet_stdout, "client_id=")?)?;
+    let testnet = create("testnet")?;
+    require_success(&testnet)?;
+    let testnet_stdout = stdout(&testnet)?;
+    let testnet_client_id = Uuid::parse_str(output_field(&testnet_stdout, "client_id=")?)?;
+
+    let allow = |client: Uuid, route: [&str; 5]| {
+        let [
+            network,
+            asset,
+            destination_network,
+            destination_asset,
+            recipient,
+        ] = route;
+        let mut args = database.args(&["client", "allow-near-intents-destination"]);
+        args.extend([
+            OsString::from("--client-id"),
+            OsString::from(client.to_string()),
+            OsString::from("--network"),
+            OsString::from(network),
+            OsString::from("--asset"),
+            OsString::from(asset),
+            OsString::from("--destination-network"),
+            OsString::from(destination_network),
+            OsString::from("--destination-asset"),
+            OsString::from(destination_asset),
+            OsString::from("--recipient"),
+            OsString::from(recipient),
+        ]);
+        run_admin(args)
+    };
+    let route = [
+        "eip155:8453",
+        BASE_USDC,
+        "near:mainnet",
+        NEAR_USDC,
+        "merchant.near",
+    ];
+
+    for rejected in [
+        // The origin must be an EVM network and its canonical Circle USDC.
+        [
+            "near:mainnet",
+            NEAR_USDC,
+            "eip155:8453",
+            BASE_USDC,
+            "merchant.near",
+        ],
+        [
+            "eip155:84532",
+            "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+            "near:mainnet",
+            NEAR_USDC,
+            "merchant.near",
+        ],
+        [
+            "eip155:8453",
+            "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2",
+            "near:mainnet",
+            NEAR_USDC,
+            "merchant.near",
+        ],
+        [
+            "eip155:8453",
+            "USDC",
+            "near:mainnet",
+            NEAR_USDC,
+            "merchant.near",
+        ],
+        // The destination must be another network's canonical Circle USDC.
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "eip155:8453",
+            BASE_USDC,
+            "0x1111111111111111111111111111111111111111",
+        ],
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "near:mainnet",
+            "usdt.tether-token.near",
+            "merchant.near",
+        ],
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "near:testnet",
+            NEAR_USDC,
+            "merchant.testnet",
+        ],
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "solana:mainnet",
+            NEAR_USDC,
+            "merchant.near",
+        ],
+        // The recipient must be an account on the destination network.
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "near:mainnet",
+            NEAR_USDC,
+            "INVALID ACCOUNT",
+        ],
+        // There are no wildcard rows.
+        ["eip155:8453", BASE_USDC, "near:mainnet", NEAR_USDC, "*"],
+        [
+            "eip155:8453",
+            BASE_USDC,
+            "near:mainnet",
+            "*",
+            "merchant.near",
+        ],
+        [
+            "eip155:8453",
+            "*",
+            "near:mainnet",
+            NEAR_USDC,
+            "merchant.near",
+        ],
+    ] {
+        let output = allow(client_id, rejected)?;
+        require_failure(&output)?;
+        assert_eq!(output.stdout, b"");
+    }
+    // A testnet client cannot hold a mainnet route, and an unknown client
+    // cannot hold any.
+    for client in [testnet_client_id, Uuid::new_v4()] {
+        let output = allow(client, route)?;
+        require_failure(&output)?;
+        assert_eq!(output.stdout, b"");
+    }
+    let row_count: i64 = sqlx::query_scalar("SELECT count(*) FROM near_intents_destinations")
+        .fetch_one(&database.scoped)
+        .await?;
+    assert_eq!(row_count, 0);
+
+    // The grant is idempotent and stores the EVM asset in canonical lowercase.
+    for _ in 0..2 {
+        let allowed = allow(client_id, route)?;
+        require_success(&allowed)?;
+        assert_eq!(
+            output_field(&stdout(&allowed)?, "updated_client_id=")?,
+            client_id.to_string()
+        );
+    }
+    let rows = sqlx::query(
+        "SELECT client_id, network, asset, destination_network, destination_asset, recipient \
+         FROM near_intents_destinations",
+    )
+    .fetch_all(&database.scoped)
+    .await?;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.try_get::<Uuid, _>("client_id")?, client_id);
+    assert_eq!(row.try_get::<String, _>("network")?, "eip155:8453");
+    assert_eq!(
+        row.try_get::<String, _>("asset")?,
+        BASE_USDC.to_ascii_lowercase()
+    );
+    assert_eq!(
+        row.try_get::<String, _>("destination_network")?,
+        "near:mainnet"
+    );
+    assert_eq!(row.try_get::<String, _>("destination_asset")?, NEAR_USDC);
+    assert_eq!(row.try_get::<String, _>("recipient")?, "merchant.near");
+
+    database.cleanup().await
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResult {
@@ -277,8 +540,8 @@ async fn admin_cli_migrates_and_enforces_the_full_client_lifecycle() -> TestResu
         sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success = true")
             .fetch_one(&database.scoped)
             .await?;
-    // 0001_initial + 0002_multichain + 0003_retry_anchors.
-    assert_eq!(migration_count, 3);
+    // 0001_initial + 0002_multichain + 0003_retry_anchors + 0004_near_intents.
+    assert_eq!(migration_count, 4);
 
     let short_pepper = database.directory.write_secret("short-pepper", "short")?;
     let mut short_pepper_args = database.args(&["client", "create"]);

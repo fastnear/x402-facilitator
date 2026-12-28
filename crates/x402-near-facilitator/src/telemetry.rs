@@ -31,6 +31,7 @@ pub struct Metrics {
     readiness_failure_transitions: Counter<u64>,
     idempotency_replays: Counter<u64>,
     settlement_results: Counter<u64>,
+    near_intents_settlements: Counter<u64>,
     pending_settlements: Gauge<u64>,
     journal_state_rows: Gauge<u64>,
     oldest_pending_age_seconds: Gauge<f64>,
@@ -163,6 +164,9 @@ impl Metrics {
                 .build(),
             idempotency_replays: meter.u64_counter("x402_idempotency_replays_total").build(),
             settlement_results: meter.u64_counter("x402_settlement_results_total").build(),
+            near_intents_settlements: meter
+                .u64_counter("x402_near_intents_settlements_total")
+                .build(),
             pending_settlements: meter.u64_gauge("x402_pending_settlements").build(),
             journal_state_rows: meter.u64_gauge("x402_journal_state_rows").build(),
             oldest_pending_age_seconds: meter.f64_gauge("x402_oldest_pending_age_seconds").build(),
@@ -245,6 +249,22 @@ impl Metrics {
             &[
                 KeyValue::new("result", result),
                 KeyValue::new("reason", reason.to_owned()),
+            ],
+        );
+    }
+
+    /// Count one `/settle` answer of the `near-intents` delivery method.
+    ///
+    /// `round` is `quote`, `transfer`, or `request`; `result` is an x402
+    /// reason code or one of a few fixed words. Both are closed static sets
+    /// chosen by the method's engine, never request data: no address, deposit
+    /// instrument, transaction, token, or payment identifier reaches a label.
+    pub fn record_near_intents(&self, round: &'static str, result: &'static str) {
+        self.near_intents_settlements.add(
+            1,
+            &[
+                KeyValue::new("round", round),
+                KeyValue::new("result", result),
             ],
         );
     }

@@ -29,8 +29,8 @@ use near_primitives::views::{
     FinalExecutionOutcomeView, FinalExecutionStatus,
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Row as _};
 use tokio::sync::Barrier;
 use tower::ServiceExt as _;
 use url::Url;
@@ -43,7 +43,7 @@ use x402_facilitator_local::FacilitatorLocal;
 use x402_types::chain::{ChainIdPattern, ChainProviderOps, ChainRegistry};
 use x402_types::scheme::{SchemeBlueprints, SchemeConfig, SchemeRegistry};
 
-use super::{AppState, OPENAPI_YAML, router};
+use super::{AppState, OPENAPI_YAML, router, settle_transaction_proof_reading};
 use crate::VERSION;
 use crate::auth::{ApiKeyAuthenticator, digest_api_key};
 use crate::catalog::Catalog;
@@ -53,6 +53,13 @@ use crate::config::{
     SponsorshipConfig,
 };
 use crate::leadership::ReadinessState;
+use crate::near_intents::engine::DestinationRoute;
+use crate::near_intents::request::tests::{
+    ORIGIN_ASSET as INTENTS_ORIGIN_ASSET, TRANSACTION as INTENTS_TRANSACTION, quote_request,
+    transfer_request,
+};
+use crate::near_intents::testkit::{self, Call, MockOneClick, ScriptedReader};
+use crate::protocol::parse_request;
 use crate::store::{ApiClient, PgStore, SettlementState};
 use crate::telemetry::Metrics;
 
@@ -394,6 +401,7 @@ fn service_config() -> TestResult<ServiceConfig> {
         payment_identifier: PaymentIdentifierConfig::default(),
         accept_v1: false,
         eip155: None,
+        near_intents: None,
     })
 }
 
@@ -1931,6 +1939,483 @@ async fn custom_http_surface_matches_x402_contract() -> TestResult {
         assert_base_protocol_contract(&database, metrics).await
     }
     .await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}
+
+// ---------------------------------------------------------------------------
+// near-intents: the client-submitted `transaction-proof` method
+// ---------------------------------------------------------------------------
+
+const NEAR_MAINNET_USDC: &str = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+const INTENTS_PAYER: &str = "0x2527D02599Ba641c19Fea793Cd0f9A6e8457c317";
+
+/// A Base-mainnet instance with the method enabled, as production validates it.
+fn base_near_intents_config(quotes_per_minute: u32) -> TestResult<ServiceConfig> {
+    let mut config = base_protocol_config()?;
+    config.environment = Environment::Mainnet;
+    config.network = "eip155:8453".to_owned();
+    config.asset = INTENTS_ORIGIN_ASSET.to_ascii_lowercase();
+    config.eip155 = Some(Eip155Config {
+        chain_id: 8_453,
+        required_confirmations: 2,
+        gas_limit: 120_000,
+        max_fee_per_gas_wei: "1000000000".to_owned(),
+    });
+    config.near_intents = Some(serde_json::from_value(json!({
+        "api_base_url": "https://1click.test.invalid",
+        "destinations": [{ "network": "near:mainnet", "asset": NEAR_MAINNET_USDC }],
+        "slippage_tolerance_bps": { "min": 10, "max": 300, "default": 100 },
+        "quotes_per_minute": quotes_per_minute,
+    }))?);
+    config.validate()?;
+    Ok(config)
+}
+
+struct NearIntentsApplication {
+    router: Router,
+    state: AppState,
+    readiness: ReadinessState,
+    oneclick: MockOneClick,
+}
+
+// The engine is the production one, built from the validated config block; its
+// 1Click client talks to a loopback stand-in. The chain provider is the
+// offline NEAR-backed one of `build_base_protocol_application`, which can
+// read no EVM evidence: over HTTP a transfer payload therefore fails closed,
+// and the confirmed path is driven through the handler's explicit-reader form.
+async fn build_near_intents_application(
+    store: PgStore,
+    metrics: Metrics,
+    quotes_per_minute: u32,
+) -> TestResult<NearIntentsApplication> {
+    let config = base_near_intents_config(quotes_per_minute)?;
+    let settings = config
+        .near_intents
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("the near_intents block is missing"))?
+        .settings(&config)?;
+    let oneclick = MockOneClick::default();
+    let near_intents = testkit::engine(settings, &oneclick)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let rpc = Arc::new(MockRpc::new());
+    let primary: Arc<dyn NearRpc> = rpc.clone();
+    let backup: Arc<dyn NearRpc> = rpc;
+    let provider = NearChainProvider::new(
+        NearNetwork::Testnet,
+        primary,
+        Arc::new(test_signer(BASE_PROTOCOL_SIGNER)?),
+    )
+    .with_backup_rpc(backup);
+    let auth = ApiKeyAuthenticator::new(store.clone(), Environment::Mainnet, TEST_PEPPER)?;
+    let readiness = ReadinessState::default();
+    let state = AppState::new(
+        config,
+        store,
+        auth,
+        None,
+        ChainProvider::Near(provider),
+        readiness.clone(),
+        Catalog::empty(),
+        metrics,
+    )
+    .with_near_intents(near_intents);
+    Ok(NearIntentsApplication {
+        router: router(state.clone()),
+        state,
+        readiness,
+        oneclick,
+    })
+}
+
+async fn seed_mainnet_client(store: &PgStore, seed: u8) -> TestResult<(ApiClient, String)> {
+    let client = ApiClient {
+        id: Uuid::new_v4(),
+        name: format!("near-intents-http-{seed}"),
+        environment: "mainnet".to_owned(),
+        daily_budget_yocto_near: "100000".to_owned(),
+        verify_rate_per_minute: 100,
+        settle_rate_per_minute: 100,
+    };
+    let prefix = format!("x402_live_{}", hex::encode([seed; 12]));
+    let raw = format!("{prefix}.{}", hex::encode([seed.wrapping_add(1); 32]));
+    let digest = digest_api_key(&TEST_PEPPER, raw.as_bytes())?;
+    store
+        .create_client(&client, Uuid::new_v4(), &prefix, &digest)
+        .await?;
+    Ok((client, raw))
+}
+
+async fn get(router: &Router, path: &str) -> TestResult<TestResponse> {
+    call(
+        router,
+        http_request(Method::GET, path, Vec::new(), None, None, None)?,
+    )
+    .await
+}
+
+async fn post_json(
+    router: &Router,
+    path: &str,
+    key: &str,
+    body: &Value,
+) -> TestResult<TestResponse> {
+    call(
+        router,
+        http_request(
+            Method::POST,
+            path,
+            serde_json::to_vec(body)?,
+            Some("application/json"),
+            Some(key),
+            None,
+        )?,
+    )
+    .await
+}
+
+/// The transfer payload that redeems the quote in a `/settle` quote answer.
+fn redeeming_transfer(quoted: &Value, identifier: Option<&str>) -> TestResult<Value> {
+    let extra = &quoted["extra"];
+    let token = extra["operationToken"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("the quote answer has no operation token"))?;
+    let mut request = transfer_request(token);
+    let accepted = &mut request["paymentPayload"]["accepted"];
+    accepted["payTo"] = extra["depositAddress"].clone();
+    accepted["amount"] = extra["amountIn"].clone();
+    accepted["extra"]["refundDeadline"] = extra["refundDeadline"].clone();
+    if let Some(identifier) = identifier {
+        request["paymentPayload"]["extensions"] = json!({
+            "payment-identifier": {
+                "info": { "required": true, "id": identifier },
+                "schema": {},
+            },
+        });
+    }
+    Ok(request)
+}
+
+async fn consumption_rows(pool: &PgPool) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM near_intents_consumptions")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn near_intents_is_advertised_only_by_an_instance_that_enables_it() -> TestResult {
+    let metrics = Metrics::for_tests();
+    let enabled = build_near_intents_application(disconnected_store(), metrics.clone(), 10).await?;
+    let supported = get(&enabled.router, "/supported").await?;
+    assert_eq!(supported.status, StatusCode::OK);
+    let supported = supported.json()?;
+    assert_eq!(
+        supported["kinds"],
+        json!([{
+            "x402Version": 2,
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "extra": {
+                "transaction-proof": { "bindingModes": ["instrument"] },
+                "near-intents": {
+                    "slippageTolerance": { "min": 10, "max": 300, "default": 100 },
+                },
+            },
+        }])
+    );
+    assert_eq!(
+        supported["signers"]["eip155:8453"],
+        json!([BASE_PROTOCOL_SIGNER])
+    );
+    let llms = get(&enabled.router, "/llms.txt").await?;
+    assert_eq!(llms.status, StatusCode::OK);
+    let llms = String::from_utf8(llms.bytes)?;
+    assert!(llms.contains("- NEAR Intents delivery: enabled."));
+    assert!(llms.contains("Circle USDC on: near:mainnet."));
+    assert!(llms.contains("- Facilitator fee: 0\n"));
+
+    // An instance without the block says nothing about the method.
+    let disabled = build_base_protocol_application(disconnected_store(), metrics)?;
+    let supported = get(&disabled.router, "/supported").await?.json()?;
+    assert_eq!(
+        supported["kinds"],
+        json!([{ "x402Version": 2, "scheme": "exact", "network": "eip155:84532" }])
+    );
+    let llms = String::from_utf8(get(&disabled.router, "/llms.txt").await?.bytes)?;
+    assert!(!llms.contains("NEAR Intents"));
+    assert!(!llms.contains("transaction-proof"));
+    Ok(())
+}
+
+// One ordered story over the real router and the durable store.
+#[allow(clippy::too_many_lines)]
+async fn assert_near_intents_contract(database: &TestDatabase) -> TestResult {
+    let metrics = Metrics::for_tests();
+
+    // An instance without the block refuses the method on both routes, before
+    // any policy or store lookup.
+    let (_testnet_client, testnet_key) = seed_client(&database.store, 31, 100, 100).await?;
+    let disabled = build_base_protocol_application(database.store.clone(), metrics.clone())?;
+    ready(&disabled.readiness);
+    let mut sepolia_quote = quote_request();
+    for entry in ["/paymentPayload/accepted", "/paymentRequirements"] {
+        let entry = sepolia_quote
+            .pointer_mut(entry)
+            .ok_or_else(|| std::io::Error::other("fixture entry is missing"))?;
+        entry["network"] = json!("eip155:84532");
+        entry["asset"] = json!(BASE_SEPOLIA_USDC);
+    }
+    let refused = post_json(&disabled.router, "/settle", &testnet_key, &sepolia_quote).await?;
+    assert_eq!(refused.status, StatusCode::OK);
+    let refused = refused.json()?;
+    assert_eq!(refused["success"], false);
+    assert_eq!(refused["errorReason"], "unsupported_asset_transfer_method");
+    let refused = post_json(&disabled.router, "/verify", &testnet_key, &sepolia_quote).await?;
+    assert_eq!(refused.status, StatusCode::OK);
+    assert_eq!(
+        refused.json()?["invalidReason"],
+        "unsupported_asset_transfer_method"
+    );
+
+    let application = build_near_intents_application(database.store.clone(), metrics, 3).await?;
+    let (client, key) = seed_mainnet_client(&database.store, 41).await?;
+    ready(&application.readiness);
+    let router = &application.router;
+
+    // `/verify` is never used for the method, on an instance that serves it.
+    let verify = post_json(router, "/verify", &key, &quote_request()).await?;
+    assert_eq!(verify.status, StatusCode::OK);
+    let verify = verify.json()?;
+    assert_eq!(verify["isValid"], false);
+    assert_eq!(verify["invalidReason"], "unsupported_asset_transfer_method");
+
+    // The static envelope checks come first and keep their codes.
+    let mut wrong_asset = quote_request();
+    for entry in ["/paymentPayload/accepted", "/paymentRequirements"] {
+        let entry = wrong_asset
+            .pointer_mut(entry)
+            .ok_or_else(|| std::io::Error::other("fixture entry is missing"))?;
+        entry["asset"] = json!("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2");
+    }
+    let wrong_asset = post_json(router, "/settle", &key, &wrong_asset).await?;
+    assert_eq!(wrong_asset.json()?["errorReason"], "invalid_asset");
+
+    // Without an exact destination row nothing is quoted, and 1Click is not
+    // asked: a quote allocates a live deposit address.
+    let unlisted = post_json(router, "/settle", &key, &quote_request()).await?;
+    assert_eq!(unlisted.status, StatusCode::OK);
+    assert_eq!(unlisted.json()?["errorReason"], "payee_not_allowed");
+    assert_eq!(application.oneclick.calls(), []);
+
+    // The policy row is granted in checksum case and matched canonically.
+    database
+        .store
+        .allow_near_intents_destination(
+            client.id,
+            &DestinationRoute {
+                origin_network: "eip155:8453",
+                origin_asset: INTENTS_ORIGIN_ASSET,
+                destination_network: "near:mainnet",
+                destination_asset: NEAR_MAINNET_USDC,
+                recipient: "merchant.near",
+            },
+        )
+        .await?;
+
+    // An unready instance quotes nothing.
+    application.readiness.set_rpc(false);
+    let unready = post_json(router, "/settle", &key, &quote_request()).await?;
+    assert_eq!(unready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(unready.headers.contains_key(RETRY_AFTER));
+    assert_eq!(unready.json()?["error"]["code"], "settlement_unavailable");
+    assert_eq!(application.oneclick.calls(), []);
+    application.readiness.set_rpc(true);
+
+    // Round one: the quote resolves the requirements. It is not a receipt.
+    let quoted = post_json(router, "/settle", &key, &quote_request()).await?;
+    assert_eq!(quoted.status, StatusCode::OK);
+    let quoted = quoted.json()?;
+    assert_eq!(quoted["success"], false);
+    assert_eq!(quoted["errorReason"], "requirements_unresolved");
+    assert_eq!(quoted["network"], "eip155:8453");
+    assert_eq!(quoted["transaction"], "");
+    assert!(quoted.get("payer").is_none());
+    assert!(quoted.get("amount").is_none());
+    assert_eq!(quoted["extra"]["depositAddress"], testkit::DEFAULT_DEPOSIT);
+    assert_eq!(quoted["extra"]["amountIn"], "1005333");
+    assert!(quoted["extra"]["refundDeadline"].is_string());
+    assert!(quoted["extra"]["operationToken"].is_string());
+    assert_eq!(
+        quoted["extra"].as_object().map(serde_json::Map::len),
+        Some(4)
+    );
+    // The single 1Click call is the exact-output swap the merchant priced,
+    // with no fee added by this facilitator.
+    let calls = application.oneclick.calls();
+    let [Call::Quote(sent)] = calls.as_slice() else {
+        return Err(std::io::Error::other("expected exactly one 1Click quote call").into());
+    };
+    assert_eq!(sent["dry"], false);
+    assert_eq!(sent["swapType"], "EXACT_OUTPUT");
+    assert_eq!(sent["amount"], "1000000");
+    assert_eq!(sent["recipient"], "merchant.near");
+    assert_eq!(sent["refundTo"], INTENTS_PAYER);
+    assert!(sent.get("appFees").is_none());
+    assert_eq!(consumption_rows(&database.pool).await?, 0);
+
+    // Round two over HTTP: this offline provider can read no origin evidence,
+    // so the answer is a retryable 503 and nothing is recorded.
+    let identifier = "near-intents-http-0001";
+    let transfer = redeeming_transfer(&quoted, Some(identifier))?;
+    let indeterminate = post_json(router, "/settle", &key, &transfer).await?;
+    assert_eq!(indeterminate.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(indeterminate.headers.contains_key(RETRY_AFTER));
+    assert_eq!(indeterminate.json()?["error"]["code"], "rpc_unavailable");
+    assert_eq!(consumption_rows(&database.pool).await?, 0);
+
+    // The same request with confirmed origin evidence settles: one atomic
+    // claim, and a receipt for the client's own transaction.
+    let parsed = parse_request(
+        &serde_json::to_vec(&transfer)?,
+        &PaymentIdentifierConfig::default(),
+        false,
+    )
+    .map_err(|_| std::io::Error::other("the transfer request did not parse"))?;
+    let reader = ScriptedReader::confirmed(INTENTS_PAYER);
+    let settled =
+        settle_transaction_proof_reading(&application.state, &reader, client.id, &parsed).await;
+    assert_eq!(settled.status(), StatusCode::OK);
+    let receipt_bytes = to_bytes(settled.into_body(), 1_048_576).await?.to_vec();
+    let receipt: Value = serde_json::from_slice(&receipt_bytes)?;
+    assert_eq!(
+        receipt,
+        json!({
+            "success": true,
+            "payer": INTENTS_PAYER,
+            "transaction": INTENTS_TRANSACTION,
+            "network": "eip155:8453",
+            "amount": "1005333",
+            "extra": {
+                "destinationNetwork": "near:mainnet",
+                "destinationTxHash": testkit::DESTINATION_TRANSACTION,
+                "destinationAmount": "1000000",
+            },
+        })
+    );
+    assert_eq!(
+        reader.calls(),
+        vec![(
+            INTENTS_TRANSACTION.to_owned(),
+            testkit::DEFAULT_DEPOSIT.to_ascii_lowercase(),
+            1_005_333,
+        )]
+    );
+    let row = sqlx::query(
+        "SELECT consumption_key, api_client_id, payment_identifier, network, \
+                origin_transaction, response_bytes \
+         FROM near_intents_consumptions",
+    )
+    .fetch_one(&database.pool)
+    .await?;
+    assert_eq!(
+        row.try_get::<String, _>("consumption_key")?,
+        format!(
+            "eip155:8453:{}",
+            testkit::DEFAULT_DEPOSIT.to_ascii_lowercase()
+        )
+    );
+    assert_eq!(row.try_get::<Uuid, _>("api_client_id")?, client.id);
+    assert_eq!(
+        row.try_get::<Option<String>, _>("payment_identifier")?
+            .as_deref(),
+        Some(identifier)
+    );
+    assert_eq!(row.try_get::<String, _>("network")?, "eip155:8453");
+    assert_eq!(
+        row.try_get::<String, _>("origin_transaction")?,
+        INTENTS_TRANSACTION
+    );
+    let stored = row.try_get::<Vec<u8>, _>("response_bytes")?;
+    assert_eq!(stored, receipt_bytes);
+    // The bearer credential is never persisted or returned.
+    let token = quoted["extra"]["operationToken"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&stored).contains(token));
+
+    // A lost receipt is recovered over HTTP by the payment identifier, byte
+    // for byte, without another origin read — and even while unready.
+    application.readiness.set_relayer(false);
+    let replay = post_json(router, "/settle", &key, &transfer).await?;
+    assert_eq!(replay.status, StatusCode::OK);
+    assert_eq!(replay.bytes, receipt_bytes);
+    application.readiness.set_relayer(true);
+
+    // The identifier is bound to that request: another body under it is 409.
+    let mut other_body = transfer.clone();
+    other_body["paymentPayload"]["payload"]["transactionId"] =
+        json!("0x1111111111111111111111111111111111111111111111111111111111111111");
+    let conflict = post_json(router, "/settle", &key, &other_body).await?;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(
+        conflict.json()?["error"]["code"],
+        "payment_identifier_conflict"
+    );
+
+    // The instrument is single-use: presenting it again as a new request,
+    // with the same confirmed evidence, is a duplicate.
+    for identifier in [None, Some("near-intents-http-0002")] {
+        let again = redeeming_transfer(&quoted, identifier)?;
+        let parsed = parse_request(
+            &serde_json::to_vec(&again)?,
+            &PaymentIdentifierConfig::default(),
+            false,
+        )
+        .map_err(|_| std::io::Error::other("the transfer request did not parse"))?;
+        let duplicate =
+            settle_transaction_proof_reading(&application.state, &reader, client.id, &parsed).await;
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        let duplicate: Value =
+            serde_json::from_slice(&to_bytes(duplicate.into_body(), 1_048_576).await?)?;
+        assert_eq!(duplicate["success"], false);
+        assert_eq!(duplicate["errorReason"], "duplicate_settlement");
+    }
+    assert_eq!(consumption_rows(&database.pool).await?, 1);
+
+    // Quote minting is limited per API client (three a minute here), counted
+    // in fixed one-minute windows. Seven consecutive requests span at most
+    // two windows, so at least one is refused whatever the wall clock reads.
+    application.oneclick.clear_calls();
+    let mut minted = 0_usize;
+    let mut limited = 0_usize;
+    for _ in 0..7 {
+        let response = post_json(router, "/settle", &key, &quote_request()).await?;
+        if response.status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(response.json()?["error"]["code"], "rate_limit_exceeded");
+            limited += 1;
+        } else {
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.json()?["errorReason"], "requirements_unresolved");
+            minted += 1;
+        }
+    }
+    assert!(limited >= 1);
+    assert!(minted <= 6);
+    // A refused request never reaches 1Click.
+    assert_eq!(application.oneclick.calls().len(), minted);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn near_intents_settles_over_http_against_the_durable_store() -> TestResult {
+    let Some(database) = TestDatabase::from_explicit_environment().await? else {
+        return Ok(());
+    };
+    let result = assert_near_intents_contract(&database).await;
     let cleanup = database.cleanup().await;
     result?;
     cleanup

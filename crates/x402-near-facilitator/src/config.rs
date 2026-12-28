@@ -127,6 +127,65 @@ pub struct ServiceConfig {
     /// omitted (and `None`) for NEAR configs so they parse unchanged.
     #[serde(default)]
     pub eip155: Option<Eip155Config>,
+    /// NEAR Intents delivery (`near-intents` over the client-submitted
+    /// `transaction-proof` method). Off, and not advertised, unless present.
+    /// Valid only on an eip155 mainnet instance: upstream defines the
+    /// `transaction-proof` binding for EVM origins only, and the 1Click
+    /// backend serves mainnet assets only.
+    #[serde(default)]
+    pub near_intents: Option<NearIntentsConfig>,
+}
+
+/// Parameters of the `near-intents` asset delivery method.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NearIntentsConfig {
+    /// HTTPS origin of the NEAR Intents 1Click Swap API.
+    pub api_base_url: Url,
+    /// The ED25519 key 1Click signs quotes with, as `ed25519:<base58>`. When
+    /// set, a quote without a valid signature under it is never served.
+    #[serde(default)]
+    pub quote_signing_public_key: Option<String>,
+    /// Destination assets this instance delivers. Exact rows, no wildcards.
+    pub destinations: Vec<NearIntentsDestination>,
+    /// The slippage range advertised on `/supported`, in basis points.
+    pub slippage_tolerance_bps: SlippageToleranceConfig,
+    /// The least `maxTimeoutSeconds` (deposit window) a resource server may ask.
+    #[serde(default = "default_min_deposit_window_seconds")]
+    pub min_deposit_window_seconds: u64,
+    /// The greatest `maxTimeoutSeconds` (deposit window) a resource server may ask.
+    #[serde(default = "default_max_deposit_window_seconds")]
+    pub max_deposit_window_seconds: u64,
+    /// How long an operation token stays redeemable after the refund deadline.
+    #[serde(default = "default_token_grace_seconds")]
+    pub token_grace_seconds: u64,
+    /// Quotes one API client may mint per minute. Each allocates a live
+    /// deposit address.
+    #[serde(default = "default_quotes_per_minute")]
+    pub quotes_per_minute: u32,
+    /// Timeout of one 1Click request.
+    #[serde(default = "default_near_intents_timeout_seconds")]
+    pub request_timeout_seconds: u64,
+    /// Optional 1Click referral tag.
+    #[serde(default)]
+    pub referral: Option<String>,
+}
+
+/// One destination asset: a mainnet network and its canonical Circle USDC.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NearIntentsDestination {
+    pub network: String,
+    pub asset: String,
+}
+
+/// Slippage tolerance bounds in basis points: `min <= default <= max`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SlippageToleranceConfig {
+    pub min: u32,
+    pub max: u32,
+    pub default: u32,
 }
 
 /// EVM-specific settlement parameters, selected when `chain_kind` is `eip155`.
@@ -210,6 +269,13 @@ pub struct SecretFiles {
     pub api_key_pepper: PathBuf,
     pub primary_rpc_url: Option<PathBuf>,
     pub backup_rpc_url: Option<PathBuf>,
+    /// The 1Click partner API key. Required when `near_intents` is configured.
+    pub near_intents_api_key: Option<PathBuf>,
+    /// The current operation-token key, `<keyId>:<64 hex>`. Required when
+    /// `near_intents` is configured.
+    pub near_intents_token_key: Option<PathBuf>,
+    /// The previous operation-token key, kept verify-only during a rotation.
+    pub near_intents_previous_token_key: Option<PathBuf>,
 }
 
 #[allow(missing_debug_implementations)]
@@ -220,6 +286,9 @@ pub struct RuntimeSecrets {
     pub api_key_pepper: Zeroizing<String>,
     pub primary_rpc_url: Option<Zeroizing<String>>,
     pub backup_rpc_url: Option<Zeroizing<String>>,
+    pub near_intents_api_key: Option<Zeroizing<String>>,
+    pub near_intents_token_key: Option<Zeroizing<String>>,
+    pub near_intents_previous_token_key: Option<Zeroizing<String>>,
 }
 
 #[derive(Clone)]
@@ -388,7 +457,69 @@ impl ServiceConfig {
         match self.chain_kind {
             ChainKind::Near => self.validate_near(),
             ChainKind::Eip155 => self.validate_eip155(),
+        }?;
+        self.validate_near_intents()
+    }
+
+    /// Policy for the optional `near_intents` block. Runs after the chain
+    /// policy, so the origin network and asset are already known canonical.
+    fn validate_near_intents(&self) -> Result<(), ConfigError> {
+        let invalid = |message: &str| Err(ConfigError::Invalid(message.to_owned()));
+
+        let Some(near_intents) = &self.near_intents else {
+            return Ok(());
+        };
+        if self.chain_kind != ChainKind::Eip155 {
+            return invalid(
+                "near_intents requires an eip155 chain_kind: upstream defines the \
+                 transaction-proof binding for EVM origin networks only",
+            );
         }
+        if self.environment != Environment::Mainnet {
+            return invalid(
+                "near_intents requires a mainnet environment: 1Click serves mainnet assets only",
+            );
+        }
+        let origin_asset = self.asset.to_ascii_lowercase();
+        if crate::near_intents::oneclick::asset_id(&self.network, &origin_asset).is_none() {
+            return invalid("near_intents has no pinned 1Click asset for this network and asset");
+        }
+        validate_https_origin("near_intents.api_base_url", &near_intents.api_base_url)?;
+        if let Some(key) = &near_intents.quote_signing_public_key {
+            // The curve is named explicitly; a bare base58 string is refused
+            // rather than assumed to be ED25519.
+            let parsed = key
+                .starts_with("ed25519:")
+                .then(|| key.parse::<near_crypto::PublicKey>().ok())
+                .flatten();
+            if !parsed.is_some_and(|key| matches!(key.key_type(), near_crypto::KeyType::ED25519)) {
+                return invalid(
+                    "near_intents.quote_signing_public_key must be an ed25519:<base58> public key",
+                );
+            }
+        }
+        if near_intents.destinations.is_empty() {
+            return invalid("near_intents.destinations must name at least one destination");
+        }
+        for (index, destination) in near_intents.destinations.iter().enumerate() {
+            if destination.network == self.network {
+                return invalid("near_intents.destinations must differ from the origin network");
+            }
+            if network_environment(&destination.network) != Some(Environment::Mainnet)
+                || canonical_usdc_asset(&destination.network) != Some(destination.asset.as_str())
+                || crate::near_intents::oneclick::asset_id(&destination.network, &destination.asset)
+                    .is_none()
+            {
+                return invalid(
+                    "near_intents.destinations entries must be a supported mainnet network \
+                     and its canonical Circle USDC asset",
+                );
+            }
+            if near_intents.destinations[..index].contains(destination) {
+                return invalid("near_intents.destinations must not repeat an entry");
+            }
+        }
+        near_intents.validate_limits(self.request_limits.settle_timeout_seconds)
     }
 
     /// EVM-specific configuration policy: the eip155 block presence, network /
@@ -554,6 +685,110 @@ impl ServiceConfig {
     }
 }
 
+impl NearIntentsConfig {
+    /// The block's own bounds, which do not depend on the instance's chain.
+    fn validate_limits(&self, settle_timeout_seconds: u64) -> Result<(), ConfigError> {
+        const MAX_SLIPPAGE_BPS: u32 = 10_000;
+        const MIN_DEPOSIT_WINDOW_SECONDS: u64 = 60;
+        const MAX_DEPOSIT_WINDOW_SECONDS: u64 = 86_400;
+        const MAX_TOKEN_GRACE_SECONDS: u64 = 30 * 86_400;
+        const MAX_REQUEST_TIMEOUT_SECONDS: u64 = 30;
+        let invalid = |message: &str| Err(ConfigError::Invalid(message.to_owned()));
+
+        let slippage = self.slippage_tolerance_bps;
+        if slippage.min > slippage.default
+            || slippage.default > slippage.max
+            || slippage.max > MAX_SLIPPAGE_BPS
+        {
+            return invalid(
+                "near_intents.slippage_tolerance_bps must satisfy min <= default <= max <= 10000",
+            );
+        }
+        if self.min_deposit_window_seconds < MIN_DEPOSIT_WINDOW_SECONDS
+            || self.max_deposit_window_seconds > MAX_DEPOSIT_WINDOW_SECONDS
+            || self.min_deposit_window_seconds > self.max_deposit_window_seconds
+        {
+            return invalid(
+                "near_intents deposit window must satisfy 60 <= min <= max <= 86400 seconds",
+            );
+        }
+        if self.token_grace_seconds < crate::near_intents::token::MIN_GRACE_SECONDS
+            || self.token_grace_seconds > MAX_TOKEN_GRACE_SECONDS
+        {
+            return invalid(
+                "near_intents.token_grace_seconds must be between 86400 (24 hours) and 2592000",
+            );
+        }
+        if self.quotes_per_minute == 0 {
+            return invalid("near_intents.quotes_per_minute must be positive");
+        }
+        if self.request_timeout_seconds == 0
+            || self.request_timeout_seconds > MAX_REQUEST_TIMEOUT_SECONDS
+            // A settlement makes at most two 1Click calls; both must fit
+            // inside the settle deadline with room for the chain reads.
+            || self.request_timeout_seconds.saturating_mul(2)
+                >= settle_timeout_seconds
+        {
+            return invalid(
+                "near_intents.request_timeout_seconds must be 1..=30 and under half of \
+                 request_limits.settle_timeout_seconds",
+            );
+        }
+        if let Some(referral) = &self.referral
+            && (referral.is_empty()
+                || referral.len() > 64
+                || !referral
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)))
+        {
+            return invalid(
+                "near_intents.referral must be 1..=64 characters of letters, digits, '-', '_' or '.'",
+            );
+        }
+        Ok(())
+    }
+
+    /// The validated runtime settings of the method for `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `config.minimum_amount` does not fit the range
+    /// the settlement engine carries amounts in.
+    pub fn settings(
+        &self,
+        config: &ServiceConfig,
+    ) -> Result<crate::near_intents::engine::Settings, ConfigError> {
+        use crate::near_intents::engine::{DestinationAsset, Settings, SlippageBounds};
+
+        let minimum_amount = config.minimum_amount.parse::<u128>().map_err(|_| {
+            ConfigError::Invalid("minimum_amount must fit an unsigned 128-bit integer".to_owned())
+        })?;
+        Ok(Settings {
+            network: config.network.clone(),
+            asset: config.asset.to_ascii_lowercase(),
+            destinations: self
+                .destinations
+                .iter()
+                .map(|destination| DestinationAsset {
+                    network: destination.network.clone(),
+                    asset: destination.asset.clone(),
+                })
+                .collect(),
+            slippage: SlippageBounds {
+                min: self.slippage_tolerance_bps.min,
+                max: self.slippage_tolerance_bps.max,
+                default: self.slippage_tolerance_bps.default,
+            },
+            min_deposit_window_seconds: self.min_deposit_window_seconds,
+            max_deposit_window_seconds: self.max_deposit_window_seconds,
+            token_grace_seconds: self.token_grace_seconds,
+            minimum_amount,
+            quotes_per_minute: self.quotes_per_minute,
+            referral: self.referral.clone(),
+        })
+    }
+}
+
 impl SecretFiles {
     pub fn from_environment() -> Result<Self, ConfigError> {
         let database_url = required_path("DATABASE_URL_FILE")?;
@@ -566,6 +801,9 @@ impl SecretFiles {
             api_key_pepper: required_path("API_KEY_PEPPER_FILE")?,
             primary_rpc_url: optional_path("PRIMARY_RPC_URL_FILE"),
             backup_rpc_url: optional_path("BACKUP_RPC_URL_FILE"),
+            near_intents_api_key: optional_path("NEAR_INTENTS_API_KEY_FILE"),
+            near_intents_token_key: optional_path("NEAR_INTENTS_TOKEN_KEY_FILE"),
+            near_intents_previous_token_key: optional_path("NEAR_INTENTS_PREVIOUS_TOKEN_KEY_FILE"),
         })
     }
 
@@ -582,6 +820,21 @@ impl SecretFiles {
                 .transpose()?,
             backup_rpc_url: self
                 .backup_rpc_url
+                .as_deref()
+                .map(read_secret)
+                .transpose()?,
+            near_intents_api_key: self
+                .near_intents_api_key
+                .as_deref()
+                .map(read_secret)
+                .transpose()?,
+            near_intents_token_key: self
+                .near_intents_token_key
+                .as_deref()
+                .map(read_secret)
+                .transpose()?,
+            near_intents_previous_token_key: self
+                .near_intents_previous_token_key
                 .as_deref()
                 .map(read_secret)
                 .transpose()?,
@@ -613,6 +866,25 @@ impl OtelConfig {
             )),
         }
     }
+}
+
+/// Require an HTTPS origin: no credentials, path, query, or fragment. A
+/// credentialed client must never be pointed at a URL that could carry or
+/// redirect its secret somewhere unintended.
+fn validate_https_origin(name: &str, url: &Url) -> Result<(), ConfigError> {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must be an HTTPS origin without credentials, a path, query, or fragment"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_otel_endpoint(endpoint: &Url) -> Result<(), ConfigError> {
@@ -801,6 +1073,26 @@ const fn default_database_connections() -> u32 {
     10
 }
 
+const fn default_min_deposit_window_seconds() -> u64 {
+    60
+}
+
+const fn default_max_deposit_window_seconds() -> u64 {
+    3600
+}
+
+const fn default_token_grace_seconds() -> u64 {
+    crate::near_intents::token::MIN_GRACE_SECONDS
+}
+
+const fn default_quotes_per_minute() -> u32 {
+    10
+}
+
+const fn default_near_intents_timeout_seconds() -> u64 {
+    10
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,6 +1124,7 @@ mod tests {
             payment_identifier: PaymentIdentifierConfig::default(),
             accept_v1: false,
             eip155: None,
+            near_intents: None,
         }
     }
 
@@ -868,6 +1161,7 @@ mod tests {
                 gas_limit: 120_000,
                 max_fee_per_gas_wei: "1000000000".to_owned(),
             }),
+            near_intents: None,
         }
     }
 
@@ -929,6 +1223,303 @@ mod tests {
         let mut config = valid_mainnet_config();
         config.accept_v1 = true;
         assert!(config.validate().is_err());
+    }
+
+    fn valid_base_mainnet_config() -> ServiceConfig {
+        let mut config = valid_base_sepolia_config();
+        config.environment = Environment::Mainnet;
+        config.network = "eip155:8453".to_owned();
+        config.asset = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_owned();
+        config.primary_rpc_url = Url::parse("https://base-mainnet.public.blastapi.io")
+            .unwrap_or_else(|_| std::process::abort());
+        config.backup_rpc_url =
+            Url::parse("https://base.drpc.org").unwrap_or_else(|_| std::process::abort());
+        if let Some(eip155) = &mut config.eip155 {
+            eip155.chain_id = 8453;
+        }
+        config
+    }
+
+    fn near_intents_block() -> NearIntentsConfig {
+        NearIntentsConfig {
+            api_base_url: Url::parse("https://1click.chaindefuser.com")
+                .unwrap_or_else(|_| std::process::abort()),
+            quote_signing_public_key: Some(
+                "ed25519:reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc".to_owned(),
+            ),
+            destinations: vec![NearIntentsDestination {
+                network: MAINNET.to_owned(),
+                asset: NEAR_MAINNET_USDC.to_owned(),
+            }],
+            slippage_tolerance_bps: SlippageToleranceConfig {
+                min: 10,
+                max: 300,
+                default: 100,
+            },
+            min_deposit_window_seconds: 60,
+            max_deposit_window_seconds: 3600,
+            token_grace_seconds: 86_400,
+            quotes_per_minute: 10,
+            request_timeout_seconds: 10,
+            referral: None,
+        }
+    }
+
+    fn base_mainnet_with(change: impl FnOnce(&mut NearIntentsConfig)) -> ServiceConfig {
+        let mut config = valid_base_mainnet_config();
+        let mut block = near_intents_block();
+        change(&mut block);
+        config.near_intents = Some(block);
+        config
+    }
+
+    #[test]
+    fn near_intents_is_accepted_on_base_mainnet_and_off_by_default() {
+        assert!(valid_base_mainnet_config().validate().is_ok());
+        assert!(valid_base_mainnet_config().near_intents.is_none());
+        assert!(base_mainnet_with(|_| {}).validate().is_ok());
+        // The quote signature check is recommended, not required.
+        assert!(
+            base_mainnet_with(|block| block.quote_signing_public_key = None)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            base_mainnet_with(|block| block.referral = Some("fastnear-x402".to_owned()))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn near_intents_is_an_evm_mainnet_origin_feature_only() {
+        // NEAR has no upstream transaction-proof binding to be an origin with.
+        let mut near = valid_mainnet_config();
+        near.near_intents = Some(near_intents_block());
+        assert!(near.validate().is_err());
+        // 1Click serves mainnet assets only.
+        let mut sepolia = valid_base_sepolia_config();
+        sepolia.near_intents = Some(near_intents_block());
+        assert!(sepolia.validate().is_err());
+    }
+
+    #[test]
+    fn near_intents_api_url_and_signing_key_are_strict() {
+        for url in [
+            "http://1click.chaindefuser.com",
+            "https://1click.chaindefuser.com/v0",
+            "https://user:pass@1click.chaindefuser.com",
+            "https://1click.chaindefuser.com/?key=value",
+            "https://1click.chaindefuser.com/#fragment",
+        ] {
+            let Ok(url) = Url::parse(url) else {
+                std::process::abort();
+            };
+            assert!(
+                base_mainnet_with(|block| block.api_base_url = url)
+                    .validate()
+                    .is_err()
+            );
+        }
+        for key in [
+            "",
+            "reYaWhvwu8Jzo3WUM3zhn6VrhuMEF4eADL17qtRVifc",
+            "ed25519:not-base58-0OIl",
+            "secp256k1:5ftgm7wYK5gtVqq1kxMGy7gSudkrfYCbpsjL6sH1nwx2oj5NR2JktohjzB6fbEhhRERQpiwJcpwnQjxtoX3GS3cQ",
+        ] {
+            assert!(
+                base_mainnet_with(|block| block.quote_signing_public_key = Some(key.to_owned()))
+                    .validate()
+                    .is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_intents_destinations_are_exact_canonical_mainnet_rows() {
+        let destination = |network: &str, asset: &str| NearIntentsDestination {
+            network: network.to_owned(),
+            asset: asset.to_owned(),
+        };
+        for destinations in [
+            Vec::new(),
+            // The origin itself is not a destination.
+            vec![destination("eip155:8453", BASE_MAINNET_USDC)],
+            // Testnets and unknown networks have no 1Click assets.
+            vec![destination(TESTNET, NEAR_TESTNET_USDC)],
+            vec![destination(
+                "solana:mainnet",
+                "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            )],
+            // Only the canonical Circle USDC of the network.
+            vec![destination(MAINNET, "usdt.tether-token.near")],
+            vec![destination(MAINNET, "*")],
+            vec![destination("near:*", NEAR_MAINNET_USDC)],
+            vec![
+                destination(MAINNET, NEAR_MAINNET_USDC),
+                destination(MAINNET, NEAR_MAINNET_USDC),
+            ],
+        ] {
+            assert!(
+                base_mainnet_with(|block| block.destinations = destinations)
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn near_intents_bounds_are_enforced() {
+        let slippage = |min, default, max| SlippageToleranceConfig { min, max, default };
+        for bounds in [
+            slippage(101, 100, 300),
+            slippage(10, 301, 300),
+            slippage(10, 100, 10_001),
+        ] {
+            assert!(
+                base_mainnet_with(|block| block.slippage_tolerance_bps = bounds)
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            base_mainnet_with(|block| block.slippage_tolerance_bps = slippage(0, 0, 0))
+                .validate()
+                .is_ok()
+        );
+        for (min, max) in [(59, 3600), (60, 86_401), (3601, 3600)] {
+            assert!(
+                base_mainnet_with(|block| {
+                    block.min_deposit_window_seconds = min;
+                    block.max_deposit_window_seconds = max;
+                })
+                .validate()
+                .is_err()
+            );
+        }
+        // The method requires at least 24 hours of grace past the deadline.
+        for grace in [0, 86_399, 2_592_001] {
+            assert!(
+                base_mainnet_with(|block| block.token_grace_seconds = grace)
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            base_mainnet_with(|block| block.quotes_per_minute = 0)
+                .validate()
+                .is_err()
+        );
+        // Two 1Click calls must fit inside the 60-second settle deadline.
+        for timeout in [0, 30, 31] {
+            assert!(
+                base_mainnet_with(|block| block.request_timeout_seconds = timeout)
+                    .validate()
+                    .is_err(),
+                "{timeout}"
+            );
+        }
+        assert!(
+            base_mainnet_with(|block| block.request_timeout_seconds = 29)
+                .validate()
+                .is_ok()
+        );
+        for referral in ["", "has space", "x".repeat(65).as_str(), "semi;colon"] {
+            assert!(
+                base_mainnet_with(|block| block.referral = Some(referral.to_owned()))
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn near_intents_settings_use_canonical_origin_values() {
+        let config = base_mainnet_with(|_| {});
+        let Some(Ok(settings)) = config
+            .near_intents
+            .as_ref()
+            .map(|block| block.settings(&config))
+        else {
+            std::process::abort();
+        };
+        assert_eq!(settings.network, "eip155:8453");
+        // The configured asset may be checksummed; the method binds lowercase.
+        assert_eq!(settings.asset, BASE_MAINNET_USDC);
+        assert_eq!(settings.minimum_amount, 1000);
+        assert_eq!(settings.destinations.len(), 1);
+        assert_eq!(settings.destinations[0].network, MAINNET);
+        assert_eq!(settings.destinations[0].asset, NEAR_MAINNET_USDC);
+        assert_eq!(
+            (
+                settings.slippage.min,
+                settings.slippage.default,
+                settings.slippage.max
+            ),
+            (10, 100, 300)
+        );
+        assert_eq!(settings.token_grace_seconds, 86_400);
+        assert_eq!(settings.quotes_per_minute, 10);
+    }
+
+    #[test]
+    fn checked_in_near_intents_example_parses_and_validates() {
+        let document = include_str!("../../../deploy/config/base-near-intents.json.example")
+            // The example carries a placeholder signer address.
+            .replace(
+                "0xYOUR_SECP256K1_SIGNER_ADDRESS",
+                "0x51f2dbe5c2e1f3f0d9a5b6c7e8f9a0b1c2d3e4f5",
+            );
+        let Ok(config) = serde_json::from_str::<ServiceConfig>(&document) else {
+            std::process::abort();
+        };
+        assert!(config.validate().is_ok());
+        let Some(block) = &config.near_intents else {
+            std::process::abort();
+        };
+        assert_eq!(
+            block.api_base_url.as_str(),
+            "https://1click.chaindefuser.com/"
+        );
+        // The optional members default when a document omits them.
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&document) else {
+            std::process::abort();
+        };
+        for member in [
+            "quote_signing_public_key",
+            "min_deposit_window_seconds",
+            "max_deposit_window_seconds",
+            "token_grace_seconds",
+            "quotes_per_minute",
+            "request_timeout_seconds",
+        ] {
+            let Some(serde_json::Value::Object(block)) = value.get_mut("near_intents") else {
+                std::process::abort();
+            };
+            block.remove(member);
+        }
+        let Ok(minimal) = serde_json::from_value::<ServiceConfig>(value.clone()) else {
+            std::process::abort();
+        };
+        assert!(minimal.validate().is_ok());
+        let Some(block) = &minimal.near_intents else {
+            std::process::abort();
+        };
+        assert_eq!(block.quote_signing_public_key, None);
+        assert_eq!(
+            (
+                block.min_deposit_window_seconds,
+                block.max_deposit_window_seconds
+            ),
+            (60, 3600)
+        );
+        assert_eq!(block.token_grace_seconds, 86_400);
+        assert_eq!(block.quotes_per_minute, 10);
+        assert_eq!(block.request_timeout_seconds, 10);
+        // Unknown members are refused, as everywhere in this config.
+        value["near_intents"]["app_fees"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<ServiceConfig>(value).is_err());
     }
 
     #[test]
