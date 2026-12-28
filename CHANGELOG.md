@@ -13,16 +13,24 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
 ### Upgrade notes
 
 - Apply migration `0004` on **every** instance before promoting this release,
   whether or not the instance will enable `near-intents`: startup requires
   every embedded migration. It is additive (two new tables, no change to an
-  existing one), `deploy/rollout.sh` has no migration step, and the previous
-  release runs against the migrated schema, so a binary rollback needs no
-  schema change. An instance that leaves the method off never reads the new
-  tables and needs no privilege on them. See the
+  existing one). Use `deploy/rollout.sh v0.8.0 --install-only`, apply the
+  migration with the new admin binary, review default privileges, then run
+  the full rollout. The previous release runs against the migrated schema,
+  so a binary rollback needs no schema change. An instance that leaves the
+  method off never reads the new tables and needs no privilege on them. See the
   [runbook](docs/runbook.md#release-installation-and-upgrade).
+- The service crate adds `ServiceConfig.near_intents`, optional settlement
+  response fields and a method-enabled argument to both store readiness
+  checks. Set the new configuration field to `None` and pass `false` for
+  ordinary service instances. The provider API adds read-only transfer
+  observation.
 
 ### Added
 
@@ -37,8 +45,8 @@ Patch releases remain backward compatible within the current minor line.
   delivery status, and claims each deposit address once; it signs, sponsors,
   and broadcasts nothing. **Off by default**: it needs a `near_intents`
   configuration block, a 1Click partner key, an operation-token key, and an
-  exact per-client destination row. It is implemented and not deployed; the
-  recorded upstream incompatibilities and the gates before enabling it are
+  exact per-client destination row. The upstream incompatibilities and
+  the gates before enabling it are
   in [docs/near-intents-delivery.md](docs/near-intents-delivery.md).
 - `POST /settle` serves the method's quote and transfer payloads on an
   instance that enables it. New protocol reasons include
@@ -59,10 +67,18 @@ Patch releases remain backward compatible within the current minor line.
   install, facilitator promotions (testnet first, with a canary `/verify`),
   merchants with their live regression, and demos that must reproduce their
   pre-upgrade unpaid 402, then final validation. It stops at the first failed
-  gate. `--check-only` runs admission and preflight read-only.
+  gate. `--check-only` runs admission and preflight read-only. The full
+  rollout verifies migration checksums before changing any pointer and
+  requires a newly completed scheduled canary.
 
 ### Changed
 
+- Both wire dialects reject duplicate JSON members and conflicting versions
+  with HTTP 400. Sponsored payments must omit delivery selectors. Direct
+  Base payments may omit the transfer selector or specify `eip3009`.
+- Base RPC evidence rejects noncanonical hexadecimal quantities. For
+  transaction proofs, both readers must agree on the mined transfer's
+  identity. A transaction known before its receipt stays pending.
 - A request whose `paymentRequirements.extra.assetTransferMethod` is
   `transaction-proof` on an eip155 network is now parsed as that method. An
   instance without the `near_intents` block answers it with the protocol
@@ -642,7 +658,8 @@ store, leadership, HTTP) at every step.
 Initial hardened NEAR-only release lineage (durable journal, dual-RPC
 reconciliation, leadership failover, sponsorship budgets). See git history.
 
-[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/fastnear/x402-facilitator/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/fastnear/x402-facilitator/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/fastnear/x402-facilitator/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/fastnear/x402-facilitator/compare/v0.7.0...v0.7.1
