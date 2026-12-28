@@ -1,6 +1,7 @@
 use std::{cmp::Ordering, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use x402_types::proto;
@@ -15,6 +16,20 @@ const REQUEST_FINGERPRINT_DOMAIN: &[u8] = b"x402-near/request/v1\0";
 pub enum NearAssetTransferMethod {
     Delegate,
     Unsupported,
+}
+
+/// `extra.assetTransferMethod` of the client-submitted proof method (upstream
+/// `scheme_exact_transaction_proof.md`).
+pub const TRANSACTION_PROOF_METHOD: &str = "transaction-proof";
+
+/// eip155 only: which family of asset transfer method a request selects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvmRoute {
+    /// Direct ERC-3009 settlement, verified by the pinned upstream provider.
+    FacilitatorSubmitted,
+    /// The client-submitted `transaction-proof` method: the client broadcasts
+    /// its own transfer and the facilitator only reads the chain.
+    TransactionProof,
 }
 
 #[derive(Clone)]
@@ -55,6 +70,9 @@ pub struct RequestMeta {
     /// `extra.assetTransferMethod` selects classic `delegate`; any supplied
     /// selector remains unsupported until its upstream contract is stable.
     pub near_asset_transfer_method: Option<NearAssetTransferMethod>,
+    /// eip155 only: the method family, selected by the resource server's own
+    /// `paymentRequirements`. `None` on every other network.
+    pub evm_route: Option<EvmRoute>,
     pub payment_identifier: Option<String>,
 }
 
@@ -73,6 +91,7 @@ impl fmt::Debug for RequestMeta {
                 "near_asset_transfer_method",
                 &self.near_asset_transfer_method,
             )
+            .field("evm_route", &self.evm_route)
             .field("payment_identifier", &"<redacted>")
             .finish()
     }
@@ -143,6 +162,13 @@ pub struct SettleResponse {
     pub payer: Option<String>,
     pub transaction: String,
     pub network: String,
+    /// The amount settled, in atomic units of the asset on `network`. Set by
+    /// methods whose settled amount is not the requirements' `amount`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+    /// Method-specific response data (`SettleResponse.extra`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Map<String, Value>>,
 }
@@ -157,12 +183,28 @@ impl fmt::Debug for SettleResponse {
             .field("payer", &"<redacted>")
             .field("transaction", &"<redacted>")
             .field("network", &self.network)
+            .field("amount", &"<redacted>")
+            .field("extra", &"<redacted>")
             .field("extensions", &"<redacted>")
             .finish()
     }
 }
 
 impl SettleResponse {
+    /// Attach the settled amount.
+    #[must_use]
+    pub fn with_amount(mut self, amount: impl Into<String>) -> Self {
+        self.amount = Some(amount.into());
+        self
+    }
+
+    /// Attach method-specific response data.
+    #[must_use]
+    pub fn with_extra(mut self, extra: Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
     pub fn success(payer: String, transaction: String, network: String) -> Self {
         Self {
             success: true,
@@ -171,6 +213,8 @@ impl SettleResponse {
             payer: Some(payer),
             transaction,
             network,
+            amount: None,
+            extra: None,
             extensions: None,
         }
     }
@@ -189,6 +233,8 @@ impl SettleResponse {
             payer,
             transaction,
             network,
+            amount: None,
+            extra: None,
             extensions: None,
         }
     }
@@ -235,12 +281,83 @@ pub enum RequestError {
     Json(#[from] serde_json::Error),
 }
 
+/// Decode an unambiguous JSON tree before routing, validating or binding it.
+/// Deserializing straight into `Value` silently replaces earlier occurrences
+/// of a member. That can change which method, refund address or status one
+/// participant sees relative to another. Never echo member names on error.
+pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice::<UniqueValue>(bytes).map(|value| value.0)
+}
+
+struct UniqueValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueValueVisitor).map(Self)
+    }
+}
+
+struct UniqueValueVisitor;
+
+impl<'de> Visitor<'de> for UniqueValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("JSON with unique object members")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut input: M) -> Result<Value, M::Error> {
+        let mut object = Map::new();
+        while let Some(key) = input.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON member"));
+            }
+            object.insert(key, input.next_value::<UniqueValue>()?.0);
+        }
+        Ok(Value::Object(object))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut input: S) -> Result<Value, S::Error> {
+        let mut array = Vec::new();
+        while let Some(element) = input.next_element::<UniqueValue>()? {
+            array.push(element.0);
+        }
+        Ok(Value::Array(array))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("invalid JSON number"))
+    }
+}
+
 pub fn parse_request(
     body: &[u8],
     identifier_policy: &PaymentIdentifierConfig,
     accept_v1: bool,
 ) -> Result<ParsedRequest, RequestError> {
-    let mut value: Value = serde_json::from_slice(body)?;
+    let mut value = parse_json(body)?;
     let wire = if accept_v1 && value.as_object().is_some_and(v1_compat::is_v1_request) {
         WireVersion::V1
     } else {
@@ -279,7 +396,9 @@ pub fn parse_request(
         ],
         "paymentPayload",
     )?;
-    required_u8(payload, "x402Version", "paymentPayload.x402Version")?;
+    if required_u8(payload, "x402Version", "paymentPayload.x402Version")? != x402_version {
+        return Err(RequestError::Field("paymentPayload.x402Version"));
+    }
     validate_resource(payload.get("resource"))?;
     let requirements = object
         .get("paymentRequirements")
@@ -315,8 +434,15 @@ pub fn parse_request(
     required_decimal_string(accepted, "amount", "paymentPayload.accepted.amount")?;
     required_string(accepted, "payTo", "paymentPayload.accepted.payTo")?;
 
-    let (signed_delegate_action, near_asset_transfer_method) =
+    let (signed_delegate_action, near_asset_transfer_method, evm_route) =
         parse_routed_mechanism_payload(accepted, requirements, mechanism_payload, &network)?;
+    // The client-submitted method postdates the legacy dialect, which has no
+    // `resource` in its payload to bind a quote to. It is served in v2 only.
+    if wire == WireVersion::V1 && evm_route == Some(EvmRoute::TransactionProof) {
+        return Err(RequestError::Field(
+            "paymentRequirements.extra.assetTransferMethod",
+        ));
+    }
 
     let payment_identifier = extract_payment_identifier(payload, identifier_policy)?;
     let raw = proto::VerifyRequest::from(serde_json::value::to_raw_value(&value)?);
@@ -333,26 +459,68 @@ pub fn parse_request(
             pay_to,
             signed_delegate_action,
             near_asset_transfer_method,
+            evm_route,
             payment_identifier,
         },
     })
 }
+
+type RoutedPayload = (
+    Option<String>,
+    Option<NearAssetTransferMethod>,
+    Option<EvmRoute>,
+);
 
 fn parse_routed_mechanism_payload(
     accepted: &Map<String, Value>,
     requirements: &Map<String, Value>,
     mechanism_payload: &Map<String, Value>,
     network: &str,
-) -> Result<(Option<String>, Option<NearAssetTransferMethod>), RequestError> {
+) -> Result<RoutedPayload, RequestError> {
+    if network.starts_with("eip155:") {
+        // The resource server's own entry selects the method; the client's
+        // `accepted` never does. A `transaction-proof` payload is a quote
+        // request or a transaction reference, and the method names the error
+        // code for each way it can be wrong, so its members are checked by
+        // the method (as protocol rejections), not here.
+        let server_path = "paymentRequirements.extra.assetTransferMethod";
+        let client_path = "paymentPayload.accepted.extra.assetTransferMethod";
+        let server_method = parse_asset_transfer_method(requirements, server_path)?;
+        if server_method == Some(TRANSACTION_PROOF_METHOD) {
+            return Ok((None, None, Some(EvmRoute::TransactionProof)));
+        }
+        // The upstream implicit ERC-3009 decoder accepts name/version even
+        // alongside an unknown selector. Require the direct method on *both*
+        // sides before any authorization can reach the sponsored path.
+        if !matches!(server_method, None | Some("eip3009")) {
+            return Err(RequestError::Field(server_path));
+        }
+        if !matches!(
+            parse_asset_transfer_method(accepted, client_path)?,
+            None | Some("eip3009")
+        ) {
+            return Err(RequestError::Field(client_path));
+        }
+        require_direct_delivery(accepted, requirements)?;
+        return Ok((
+            parse_mechanism_payload(mechanism_payload, network)?,
+            None,
+            Some(EvmRoute::FacilitatorSubmitted),
+        ));
+    }
     if !network.starts_with("near:") {
-        return Ok((parse_mechanism_payload(mechanism_payload, network)?, None));
+        return Ok((
+            parse_mechanism_payload(mechanism_payload, network)?,
+            None,
+            None,
+        ));
     }
 
-    let accepted_method = parse_near_asset_transfer_method(
+    let accepted_method = parse_asset_transfer_method(
         accepted,
         "paymentPayload.accepted.extra.assetTransferMethod",
     )?;
-    let requirements_method = parse_near_asset_transfer_method(
+    let requirements_method = parse_asset_transfer_method(
         requirements,
         "paymentRequirements.extra.assetTransferMethod",
     )?;
@@ -362,14 +530,42 @@ fn parse_routed_mechanism_payload(
         NearAssetTransferMethod::Unsupported
     };
     let signed_delegate = if method == NearAssetTransferMethod::Delegate {
+        require_direct_delivery(accepted, requirements)?;
         parse_mechanism_payload(mechanism_payload, network)?
     } else {
         None
     };
-    Ok((signed_delegate, Some(method)))
+    Ok((signed_delegate, Some(method), None))
 }
 
-fn parse_near_asset_transfer_method<'a>(
+/// Both sponsored mechanisms pay the final recipient directly. A delivery
+/// selector must never be ignored, even if the other entry omits it.
+fn require_direct_delivery(
+    accepted: &Map<String, Value>,
+    requirements: &Map<String, Value>,
+) -> Result<(), RequestError> {
+    for (entry, path) in [
+        (
+            requirements,
+            "paymentRequirements.extra.assetDeliveryMethod",
+        ),
+        (
+            accepted,
+            "paymentPayload.accepted.extra.assetDeliveryMethod",
+        ),
+    ] {
+        if entry
+            .get("extra")
+            .and_then(|extra| extra.get("assetDeliveryMethod"))
+            .is_some()
+        {
+            return Err(RequestError::Field(path));
+        }
+    }
+    Ok(())
+}
+
+fn parse_asset_transfer_method<'a>(
     requirements: &'a Map<String, Value>,
     path: &'static str,
 ) -> Result<Option<&'a str>, RequestError> {
@@ -820,6 +1016,100 @@ mod tests {
     }
 
     #[test]
+    fn reject_duplicate_members_before_dialect_selection_routing_or_binding() {
+        let policy = PaymentIdentifierConfig::default();
+        let quote = transaction_proof_request_value(&serde_json::json!({
+            "type": "quote",
+            "refundTo": "0x2527D02599Ba641c19Fea793Cd0f9A6e8457c317",
+        }));
+        for (request, original, replacement) in [
+            (
+                &quote,
+                r#""x402Version":2"#,
+                r#""x402Version":1,"x402Version":2"#,
+            ),
+            (
+                &quote,
+                r#""assetTransferMethod":"#,
+                r#""assetTransferMethod":"eip3009","assetTransferMethod":"#,
+            ),
+            (
+                &quote,
+                r#""refundTo":"#,
+                r#""refund\u0054o":"other","refundTo":"#,
+            ),
+            (
+                &quote,
+                r#""recipient":"#,
+                r#""recipient":"other.near","recipient":"#,
+            ),
+            (
+                &v1_wire_request_value(),
+                r#""payTo":"#,
+                r#""payTo":"other","payTo":"#,
+            ),
+            (
+                &request_value(),
+                r#""amount":"#,
+                r#""amount":"9","amount":"#,
+            ),
+        ] {
+            let body = request.to_string().replace(original, replacement);
+            assert!(matches!(
+                parse_request(body.as_bytes(), &policy, true),
+                Err(RequestError::Json(_))
+            ));
+        }
+        assert!(parse_json(br#"[{"name":"a","name":"b"}]"#).is_err());
+    }
+
+    #[test]
+    fn unambiguous_requests_keep_their_values_and_fingerprints() -> Result<(), RequestError> {
+        let policy = PaymentIdentifierConfig::default();
+        let mut near = request_value();
+        near["paymentPayload"]["extensions"]["example"] =
+            serde_json::json!([null, false, "text", -1, 1.25, u64::MAX, {"nested": true}]);
+        for request in [near, eip155_request_value(), v1_wire_request_value()] {
+            let bytes = encoded(&request);
+            let original: Value = serde_json::from_slice(&bytes)?;
+            let original = if let Some(legacy) =
+                original.as_object().filter(|v| v1_compat::is_v1_request(v))
+            {
+                v1_compat::translate_v1_to_v2(legacy)?
+            } else {
+                original
+            };
+            let parsed = parse_request(&bytes, &policy, true)?;
+            assert_eq!(parsed.value, original);
+            assert_eq!(
+                request_fingerprint(&parsed.value, &[7; 32])?,
+                request_fingerprint(&original, &[7; 32])?,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_payload_versions_never_select_a_payment_method() {
+        let policy = PaymentIdentifierConfig::default();
+        for mut request in [
+            request_value(),
+            eip155_request_value(),
+            transaction_proof_request_value(&serde_json::json!({"type":"quote"})),
+        ] {
+            for version in [1, 3] {
+                request["paymentPayload"]["x402Version"] = Value::from(version);
+                for accept_v1 in [false, true] {
+                    assert!(matches!(
+                        parse_request(&encoded(&request), &policy, accept_v1),
+                        Err(RequestError::Field("paymentPayload.x402Version"))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn requirements_need_a_positive_integer_timeout() {
         let policy = PaymentIdentifierConfig::default();
         assert!(parse_request(&encoded(&request_value()), &policy, false).is_ok());
@@ -936,6 +1226,182 @@ mod tests {
         };
         assert_eq!(parsed.meta.network, "eip155:84532");
         assert!(parsed.meta.signed_delegate_action.is_none());
+        assert_eq!(parsed.meta.evm_route, Some(EvmRoute::FacilitatorSubmitted));
+        assert_eq!(parsed.meta.near_asset_transfer_method, None);
+    }
+
+    fn transaction_proof_request_value(payload: &Value) -> Value {
+        let entry = serde_json::json!({
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "amount": "1005000",
+            "payTo": "x402:unresolved",
+            "maxTimeoutSeconds": 300,
+            "extra": {
+                "assetTransferMethod": "transaction-proof",
+                "bindingMode": "instrument",
+                "assetDeliveryMethod": "near-intents",
+                "paymentFlow": "upfront",
+                "destination": {
+                    "network": "near:mainnet",
+                    "asset": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+                    "amount": "1000000",
+                    "recipient": "merchant.near",
+                },
+            },
+        });
+        serde_json::json!({
+            "x402Version": 2,
+            "paymentPayload": {
+                "x402Version": 2,
+                "resource": { "url": "https://api.example.com/premium-data" },
+                "accepted": entry,
+                "payload": payload,
+            },
+            "paymentRequirements": entry,
+        })
+    }
+
+    #[test]
+    fn eip155_transaction_proof_is_routed_by_the_server_entry() {
+        let policy = PaymentIdentifierConfig::default();
+        for payload in [
+            serde_json::json!({
+                "type": "quote",
+                "refundTo": "0x2527D02599Ba641c19Fea793Cd0f9A6e8457c317",
+            }),
+            serde_json::json!({
+                "transactionId":
+                    "0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a",
+            }),
+            // The method, not the HTTP boundary, names the error for a
+            // payload it cannot use.
+            serde_json::json!({}),
+        ] {
+            let body = encoded(&transaction_proof_request_value(&payload));
+            let Ok(parsed) = parse_request(&body, &policy, false) else {
+                std::process::abort();
+            };
+            assert_eq!(parsed.meta.evm_route, Some(EvmRoute::TransactionProof));
+            assert_eq!(parsed.meta.pay_to, "x402:unresolved");
+            assert!(parsed.meta.signed_delegate_action.is_none());
+        }
+
+        // The envelope is still strict: unknown members are malformed HTTP.
+        let mut unknown = transaction_proof_request_value(&serde_json::json!({}));
+        unknown["paymentPayload"]["accepted"]["quote"] = Value::Bool(true);
+        assert!(parse_request(&encoded(&unknown), &policy, false).is_err());
+        let mut scalar_payload = transaction_proof_request_value(&serde_json::json!({}));
+        scalar_payload["paymentPayload"]["payload"] = Value::String("quote".to_owned());
+        assert!(parse_request(&encoded(&scalar_payload), &policy, false).is_err());
+    }
+
+    #[test]
+    fn a_client_cannot_select_transaction_proof_on_its_own() {
+        let policy = PaymentIdentifierConfig::default();
+        // Only `accepted` names the method. Neither a transaction reference
+        // nor a complete authorization may reach the sponsored route.
+        let mut accepted_only = transaction_proof_request_value(&serde_json::json!({
+            "transactionId":
+                "0x9bcff372aee89b648c922b850573b22387c31d693079f5e37cd255814e2d615a",
+        }));
+        accepted_only["paymentRequirements"]["extra"] = serde_json::json!({
+            "name": "USD Coin",
+            "version": "2",
+        });
+        assert!(parse_request(&encoded(&accepted_only), &policy, false).is_err());
+
+        let mut authorization = eip155_request_value();
+        authorization["paymentPayload"]["accepted"]["extra"]["assetTransferMethod"] =
+            Value::String(TRANSACTION_PROOF_METHOD.to_owned());
+        for explicit in [false, true] {
+            if explicit {
+                authorization["paymentRequirements"]["extra"]["assetTransferMethod"] =
+                    Value::from("eip3009");
+            }
+            assert!(matches!(
+                parse_request(&encoded(&authorization), &policy, true),
+                Err(RequestError::Field(
+                    "paymentPayload.accepted.extra.assetTransferMethod"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn sponsored_evm_requires_the_default_or_explicit_eip3009_method() -> Result<(), RequestError> {
+        let policy = PaymentIdentifierConfig::default();
+        for path in [
+            "/paymentPayload/accepted/extra",
+            "/paymentRequirements/extra",
+        ] {
+            for method in [Value::from("permit2"), Value::from("unknown"), Value::Null] {
+                let mut authorization = eip155_request_value();
+                authorization
+                    .pointer_mut(path)
+                    .ok_or(RequestError::NotObject)?["assetTransferMethod"] = method;
+                assert!(parse_request(&encoded(&authorization), &policy, false).is_err());
+            }
+            let mut direct = eip155_request_value();
+            direct.pointer_mut(path).ok_or(RequestError::NotObject)?["assetTransferMethod"] =
+                Value::from("eip3009");
+            let parsed = parse_request(&encoded(&direct), &policy, false)?;
+            assert_eq!(parsed.meta.evm_route, Some(EvmRoute::FacilitatorSubmitted));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sponsored_methods_never_ignore_delivery_selectors() -> Result<(), RequestError> {
+        let policy = PaymentIdentifierConfig::default();
+        for request in [request_value(), eip155_request_value()] {
+            for path in [
+                "/paymentPayload/accepted/extra",
+                "/paymentRequirements/extra",
+            ] {
+                let mut selected = request.clone();
+                selected.pointer_mut(path).ok_or(RequestError::NotObject)?["assetDeliveryMethod"] =
+                    Value::from("near-intents");
+                assert!(parse_request(&encoded(&selected), &policy, false).is_err());
+            }
+        }
+        let mut legacy = v1_wire_request_value();
+        legacy["paymentRequirements"]["extra"]["assetDeliveryMethod"] = Value::from("near-intents");
+        assert!(parse_request(&encoded(&legacy), &policy, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_proof_never_runs_under_the_legacy_dialect() {
+        let policy = PaymentIdentifierConfig::default();
+        let mut legacy = v1_wire_request_value();
+        legacy["paymentRequirements"]["extra"]["assetTransferMethod"] =
+            Value::String(TRANSACTION_PROOF_METHOD.to_owned());
+        assert!(parse_request(&encoded(&legacy), &policy, true).is_err());
+    }
+
+    #[test]
+    fn transaction_proof_on_near_is_an_unsupported_method_not_a_route() {
+        let policy = PaymentIdentifierConfig::default();
+        let mut request = request_value();
+        for entry in ["/paymentPayload/accepted", "/paymentRequirements"] {
+            let Some(Value::Object(object)) = request.pointer_mut(entry) else {
+                std::process::abort();
+            };
+            object.insert(
+                "extra".to_owned(),
+                serde_json::json!({ "assetTransferMethod": TRANSACTION_PROOF_METHOD }),
+            );
+        }
+        let Ok(parsed) = parse_request(&encoded(&request), &policy, false) else {
+            std::process::abort();
+        };
+        assert_eq!(parsed.meta.evm_route, None);
+        assert_eq!(
+            parsed.meta.near_asset_transfer_method,
+            Some(NearAssetTransferMethod::Unsupported)
+        );
     }
 
     #[test]
@@ -1228,6 +1694,44 @@ mod tests {
     }
 
     #[test]
+    fn settlement_amount_and_extra_serialize_only_when_set() {
+        let plain = SettleResponse::success(
+            "payer.near".to_owned(),
+            "hash".to_owned(),
+            "near:mainnet".to_owned(),
+        );
+        let value = serde_json::to_value(&plain).ok();
+        assert!(
+            value
+                .as_ref()
+                .is_some_and(|value| value.get("amount").is_none())
+        );
+        assert!(
+            value
+                .as_ref()
+                .is_some_and(|value| value.get("extra").is_none())
+        );
+
+        let detailed = plain
+            .with_amount("1005000")
+            .with_extra(serde_json::json!({ "destinationAmount": "1000000" }));
+        assert_eq!(
+            serde_json::to_value(&detailed).ok(),
+            Some(serde_json::json!({
+                "success": true,
+                "payer": "payer.near",
+                "transaction": "hash",
+                "network": "near:mainnet",
+                "amount": "1005000",
+                "extra": { "destinationAmount": "1000000" },
+            }))
+        );
+        let debug = format!("{detailed:?}");
+        assert!(!debug.contains("1005000"));
+        assert!(!debug.contains("destinationAmount"));
+    }
+
+    #[test]
     fn request_metadata_debug_output_redacts_payment_material() {
         let meta = RequestMeta {
             x402_version: 2,
@@ -1238,6 +1742,7 @@ mod tests {
             pay_to: "sensitive-payee.testnet".to_owned(),
             signed_delegate_action: Some("sensitive-signed-delegate".to_owned()),
             near_asset_transfer_method: Some(NearAssetTransferMethod::Delegate),
+            evm_route: None,
             payment_identifier: Some("sensitive_identifier_1234".to_owned()),
         };
         let debug = format!("{meta:?}");

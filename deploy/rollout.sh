@@ -2,7 +2,7 @@
 # Gated rollout of a published release to the reference deployment, run from an
 # operator workstation in a checkout of this repository:
 #
-#   X402_ROLLOUT_SSH=ubuntu@<host> deploy/rollout.sh vX.Y.Z [--check-only]
+#   X402_ROLLOUT_SSH=ubuntu@<host> deploy/rollout.sh vX.Y.Z [--check-only|--install-only]
 #
 # Phases, each stopping the rollout on the first failure:
 #   1. admission   release assets, checksums, manifest source, provenance and
@@ -25,6 +25,8 @@
 #   8. validation  every workload on the release, readiness, the next canary
 #
 # --check-only runs phases 1 and 3 read-only (no backup, install, or restart).
+# --install-only stops after backup and immutable installation. Apply reviewed
+# migrations with that admin binary before running the normal rollout.
 # The rollout creates no payment signature, credential, or broadcast. Previous
 # immutable targets stay installed; the rollback command is printed on failure.
 # Topology below is the reference deployment; edit it for another host.
@@ -50,8 +52,15 @@ usage() {
 [ "$#" -ge 1 ] || usage
 version=$1
 check_only=0
-[ "${2:-}" = --check-only ] && check_only=1
+install_only=0
 [ "$#" -le 2 ] || usage
+if [ "$#" = 2 ]; then
+  case "$2" in
+    --check-only) check_only=1 ;;
+    --install-only) install_only=1 ;;
+    *) usage ;;
+  esac
+fi
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
 ssh_target=${X402_ROLLOUT_SSH:?set X402_ROLLOUT_SSH=user@host}
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -105,17 +114,19 @@ for f in deploy/install-release.sh deploy/promote-release.sh \
   deploy/merchant/install-release.sh deploy/merchant/promote-release.sh; do
   git -C "$repo_root" show "$version:$f" | cmp -s - "$top/$f" || die "$f differs from the signed tag"
 done
-git -C "$repo_root" archive "$version" examples/resource-server examples/merchant-api | tar -x -C "$work/tag"
+git -C "$repo_root" archive "$version" examples/resource-server examples/merchant-api migrations | tar -x -C "$work/tag"
 for app in resource-server merchant-api; do
   diff -rq "$work/tag/examples/$app" "$top/examples/$app" >/dev/null || die "examples/$app differs from the signed tag"
 done
 (cd "$top" && shasum -a 256 -c examples-assets.sha256 >/dev/null) || die "examples checksum manifest failed"
 archive_sha=$(shasum -a 256 "$work/assets/$archive" | cut -c1-64)
 installer_sha=$(shasum -a 256 "$top/deploy/install-release.sh" | cut -c1-64)
+admin_sha=$(shasum -a 256 "$top/x402-near-admin" | cut -c1-64)
+facilitator_sha=$(shasum -a 256 "$top/x402-near-facilitator" | cut -c1-64)
 log "admitted: source ${commit:0:12}, archive $archive_sha, image ${image##*@}"
 
 # ------------------------------------------------------------------ capture
-if [ "$check_only" = 0 ]; then
+if [ "$check_only" = 0 ] && [ "$install_only" = 0 ]; then
   phase "capture unpaid demo challenges"
   for demo in "${DEMOS[@]}"; do
     read -r name url <<<"$demo"
@@ -156,9 +167,10 @@ fi
 
 # ------------------------------------------------------------------ install
 phase "install"
-remote "rm -rf ~/x402-rollout && mkdir -m 0700 ~/x402-rollout"
-scp -q "$work/assets/$archive" "$work/assets/$archive.sha256" "$top/deploy/install-release.sh" "$ssh_target:x402-rollout/"
-remote "sudo bash -s -- $version $archive_sha $installer_sha" <<'EOF' || die "install failed"
+upload=$(remote 'mktemp -d "$HOME/x402-rollout.XXXXXXXX"')
+[[ "$upload" =~ ^/home/[A-Za-z0-9_-]+/x402-rollout\.[A-Za-z0-9]{8}$ ]] || die "unexpected upload path"
+scp -q "$work/assets/$archive" "$work/assets/$archive.sha256" "$top/deploy/install-release.sh" "$ssh_target:$upload/"
+remote "sudo bash -s -- $version $archive_sha $installer_sha $admin_sha $facilitator_sha $upload" <<'EOF' || die "install failed"
 set -euo pipefail
 version=$1; want_archive=$2; want_installer=$3
 archive="x402-near-facilitator-${version}-x86_64-unknown-linux-gnu.tar.gz"
@@ -167,17 +179,40 @@ if [ -d "$release" ]; then
   echo "already installed"
 else
   stage=$(mktemp -d /root/x402-install.XXXXXX); trap 'rm -rf "$stage"' EXIT
-  install -m 0600 "/home/$SUDO_USER/x402-rollout/$archive" "/home/$SUDO_USER/x402-rollout/$archive.sha256" "$stage/"
-  install -m 0700 "/home/$SUDO_USER/x402-rollout/install-release.sh" "$stage/"
+  install -m 0600 "$6/$archive" "$6/$archive.sha256" "$stage/"
+  install -m 0700 "$6/install-release.sh" "$stage/"
   [ "$(sha256sum "$stage/$archive" | cut -c1-64)" = "$want_archive" ] || { echo "archive hash mismatch"; exit 1; }
   [ "$(sha256sum "$stage/install-release.sh" | cut -c1-64)" = "$want_installer" ] || { echo "installer hash mismatch"; exit 1; }
   (cd "$stage" && sh ./install-release.sh "$stage/$archive" "$stage/$archive.sha256" | tail -1)
 fi
+[ "$(sha256sum "$release/x402-near-admin" | cut -c1-64)" = "$4" ]
+[ "$(sha256sum "$release/x402-near-facilitator" | cut -c1-64)" = "$5" ]
 want="${version#v}"
 [ "$("$release/x402-near-facilitator" --version)" = "x402-near-facilitator $want" ]
 [ "$("$release/x402-near-admin" --version)" = "x402-near-admin $want" ]
 echo "binaries report $want on the host"
 EOF
+remote "rm -rf -- '$upload'"
+if [ "$install_only" = 1 ]; then
+  phase "install-only complete, no promotion"
+  exit 0
+fi
+
+# Compare the signed tag's SQL with the same checksums the service requires.
+# Allow later migrations for binary rollback, but never switch any pointer
+# with a required migration missing on even one instance.
+phase "schema compatibility"
+for db in $DATABASES; do
+  applied=$(remote "sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d $db -c \"SELECT version, encode(checksum, 'hex') FROM _sqlx_migrations WHERE success\"") || die "$db migration read failed"
+  for migration in "$work/tag/migrations/"*.sql; do
+    file=${migration##*/}
+    [[ "$file" =~ ^([0-9]+)_.+\.sql$ ]] || die "unexpected migration filename"
+    number=$((10#${BASH_REMATCH[1]}))
+    digest=$(shasum -a 384 "$migration" | cut -c1-96)
+    grep -Fqx "$number|$digest" <<<"$applied" || die "$db missing or incompatible $file"
+  done
+  log "  $db migrations verified"
+done
 
 # ------------------------------------------------------------------ facilitators
 promote_facilitator() {
@@ -312,13 +347,19 @@ for unit in x402-near-facilitator@testnet x402-near-facilitator@base x402-near-f
 done
 [ "$(systemctl --failed --no-legend | wc -l)" = 0 ]
 nginx -t >/dev/null 2>&1
-since=$(date -u +"%Y-%m-%d %H:%M:%S")
+previous_start=$(systemctl show -p ExecMainStartTimestampMonotonic --value x402-canary.service)
 for _ in $(seq 1 80); do
-  journalctl -u x402-canary.service --since "$since" -o cat --no-pager | grep -qE '^Finished|Failed to start' && break
+  current_start=$(systemctl show -p ExecMainStartTimestampMonotonic --value x402-canary.service)
+  if [ -n "$current_start" ] && [ "$current_start" != "$previous_start" ] &&
+     [ "$(systemctl show -p ActiveState --value x402-canary.service)" = inactive ]; then
+    break
+  fi
   sleep 5
 done
+[ -n "$current_start" ] && [ "$current_start" != "$previous_start" ] &&
+  [ "$(systemctl show -p ActiveState --value x402-canary.service)" = inactive ] ||
+  { echo "no new completed scheduled canary"; exit 1; }
 [ "$(systemctl show -p Result --value x402-canary.service)" = success ] || { echo "scheduled canary failed"; exit 1; }
-rm -rf "/home/$SUDO_USER/x402-rollout"
 echo "eight workloads on $version, zero failed units, nginx valid, scheduled canary passed"
 EOF
 for entry in "${FACILITATORS[@]}"; do

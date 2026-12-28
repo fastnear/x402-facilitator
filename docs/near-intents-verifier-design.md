@@ -10,6 +10,10 @@
 > research and dated corrections are in
 > [near-intents-x402-progress.md](near-intents-x402-progress.md).
 
+The merged `near-intents` asset delivery method is a different mechanism
+(client-submitted transfer, 1Click delivery) and is recorded in
+[near-intents-delivery.md](near-intents-delivery.md).
+
 ## Why this is an in-tree method
 
 `intents-verifier` changes how an `exact` NEAR payment is authorized and

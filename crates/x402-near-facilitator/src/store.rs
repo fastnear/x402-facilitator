@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::config::ChainKind;
+use crate::near_intents::engine as intents;
 
 const AUTHORIZATION_SCRUB_PENDING: &str = "x402-maintenance:0003-authorization-scrub:pending";
 const AUTHORIZATION_SCRUB_COMPLETE: &str = "x402-maintenance:0003-authorization-scrub:complete";
@@ -35,8 +36,15 @@ fn embedded_migrator() -> sqlx::migrate::Migrator {
         Cow::Borrowed(include_str!("../../../migrations/0003_retry_anchors.sql")),
         false,
     );
+    let near_intents = sqlx::migrate::Migration::new(
+        4,
+        Cow::Borrowed("near intents destinations and consumption store"),
+        sqlx::migrate::MigrationType::Simple,
+        Cow::Borrowed(include_str!("../../../migrations/0004_near_intents.sql")),
+        false,
+    );
     sqlx::migrate::Migrator {
-        migrations: Cow::Owned(vec![initial, multichain, retry_anchors]),
+        migrations: Cow::Owned(vec![initial, multichain, retry_anchors, near_intents]),
         ..sqlx::migrate::Migrator::DEFAULT
     }
 }
@@ -493,28 +501,48 @@ impl PgStore {
         Ok(())
     }
 
+    /// Whether at least one API client is active and every active client has
+    /// a policy row it could settle under for this network and asset.
+    ///
+    /// A payee row always counts. A `near-intents` destination row counts
+    /// only when `near_intents_enabled`: with the method off, a client that
+    /// holds nothing else cannot settle anything, and that is still the
+    /// misconfiguration this check exists to surface.
+    ///
+    /// An instance with the method off runs the same statement it always ran
+    /// and never names the near-intents tables, so it needs no privilege on
+    /// them and behaves exactly as it did before they existed.
     pub async fn active_clients_have_payee_policy(
         &self,
         network: &str,
         asset: &str,
+        near_intents_enabled: bool,
     ) -> Result<bool, StoreError> {
-        let query = if is_eip155_network(network) {
-            "SELECT \
-                EXISTS ( \
-                    SELECT 1 FROM api_clients c \
-                    WHERE c.status = 'active' \
-                ) \
-                AND NOT EXISTS ( \
-                    SELECT 1 FROM api_clients c \
-                    WHERE c.status = 'active' \
-                      AND NOT EXISTS ( \
-                        SELECT 1 FROM api_client_payees p \
-                        WHERE p.client_id = c.id \
-                          AND p.network = $1 \
-                          AND lower(p.asset) = lower($2) \
-                      ) \
-                )"
+        let eip155 = is_eip155_network(network);
+        let payee_asset = if eip155 {
+            "lower(p.asset) = lower($2)"
         } else {
+            "p.asset = $2"
+        };
+        // Destination rows hold EVM values in canonical lowercase.
+        let destination_asset = if eip155 {
+            "d.asset = lower($2)"
+        } else {
+            "d.asset = $2"
+        };
+        let destination_policy = if near_intents_enabled {
+            format!(
+                "AND NOT EXISTS ( \
+                    SELECT 1 FROM near_intents_destinations d \
+                    WHERE d.client_id = c.id \
+                      AND d.network = $1 \
+                      AND {destination_asset} \
+                 )"
+            )
+        } else {
+            String::new()
+        };
+        let query = format!(
             "SELECT \
                 EXISTS ( \
                     SELECT 1 FROM api_clients c \
@@ -527,11 +555,12 @@ impl PgStore {
                         SELECT 1 FROM api_client_payees p \
                         WHERE p.client_id = c.id \
                           AND p.network = $1 \
-                          AND p.asset = $2 \
+                          AND {payee_asset} \
                       ) \
+                      {destination_policy} \
                 )"
-        };
-        sqlx::query_scalar(query)
+        );
+        sqlx::query_scalar(&query)
             .bind(network)
             .bind(asset)
             .fetch_one(&self.pool)
@@ -543,12 +572,28 @@ impl PgStore {
         &self,
         network: &str,
         asset: &str,
+        near_intents_enabled: bool,
     ) -> Result<bool, StoreError> {
         self.ping().await?;
         Ok(self.schema_compatible().await?
+            && (!near_intents_enabled || self.near_intents_storage_ready().await?)
             && self
-                .active_clients_have_payee_policy(network, asset)
+                .active_clients_have_payee_policy(network, asset, near_intents_enabled)
                 .await?)
+    }
+
+    // Issuing quotes without the ability to claim deposits would strand
+    // paying clients. Check each privilege separately, without a test write.
+    async fn near_intents_storage_ready(&self) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT current_setting('transaction_read_only') = 'off' AND COALESCE( \
+                has_table_privilege(to_regclass('near_intents_destinations'), 'SELECT') \
+                AND has_table_privilege(to_regclass('near_intents_consumptions'), 'SELECT') \
+                AND has_table_privilege(to_regclass('near_intents_consumptions'), 'INSERT'), \
+                false)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn lookup_api_key(
@@ -1489,6 +1534,168 @@ impl PgStore {
         Ok(())
     }
 
+    /// Permit `client_id` to sell through the `near-intents` delivery method
+    /// to exactly this destination. Idempotent. EVM values are stored in
+    /// their canonical lowercase form.
+    pub async fn allow_near_intents_destination(
+        &self,
+        client_id: Uuid,
+        route: &intents::DestinationRoute<'_>,
+    ) -> Result<(), StoreError> {
+        let route = CanonicalRoute::of(route);
+        sqlx::query(
+            "INSERT INTO near_intents_destinations ( \
+                client_id, network, asset, destination_network, destination_asset, recipient \
+             ) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        )
+        .bind(client_id)
+        .bind(route.origin_network)
+        .bind(&route.origin_asset)
+        .bind(route.destination_network)
+        .bind(&route.destination_asset)
+        .bind(&route.recipient)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `client_id` holds the exact destination policy row for `route`.
+    pub async fn near_intents_destination_allowed(
+        &self,
+        client_id: Uuid,
+        route: &intents::DestinationRoute<'_>,
+    ) -> Result<bool, StoreError> {
+        let route = CanonicalRoute::of(route);
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM near_intents_destinations \
+                WHERE client_id = $1 AND network = $2 AND asset = $3 \
+                  AND destination_network = $4 AND destination_asset = $5 \
+                  AND recipient = $6 \
+             )",
+        )
+        .bind(client_id)
+        .bind(route.origin_network)
+        .bind(&route.origin_asset)
+        .bind(route.destination_network)
+        .bind(&route.destination_asset)
+        .bind(&route.recipient)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed)
+    }
+
+    /// The `near-intents` receipt stored under `client_id`'s payment
+    /// identifier, with the fingerprint of the request that earned it.
+    pub async fn near_intents_receipt(
+        &self,
+        client_id: Uuid,
+        payment_identifier: &str,
+    ) -> Result<Option<intents::StoredReceipt>, StoreError> {
+        let row = sqlx::query(
+            "SELECT request_fingerprint, response_bytes \
+             FROM near_intents_consumptions \
+             WHERE api_client_id = $1 AND payment_identifier = $2",
+        )
+        .bind(client_id)
+        .bind(payment_identifier)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(intents::StoredReceipt {
+                fingerprint: fixed_hash(
+                    row.try_get("request_fingerprint")?,
+                    "request_fingerprint",
+                )?,
+                response: row.try_get("response_bytes")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Redeem an instrument: insert its consumption key if the key is new and
+    /// the credential window is still open on this database's clock, as one
+    /// atomic statement. This is the only write of a `near-intents`
+    /// settlement.
+    ///
+    /// Of any number of concurrent claims of one key, exactly one inserts.
+    /// The others, and every later claim, learn why they did not from the
+    /// row that won.
+    pub async fn claim_near_intents(
+        &self,
+        claim: &intents::Claim<'_>,
+    ) -> Result<intents::ClaimOutcome, StoreError> {
+        let unix_seconds = |value: u64, field: &str| {
+            i64::try_from(value)
+                .map_err(|_| StoreError::InvalidInput(format!("{field} is out of range")))
+        };
+        let credential_expiry = unix_seconds(claim.credential_expiry, "credential expiry")?;
+        let retain_until = unix_seconds(claim.retain_until, "retention bound")?;
+
+        let attempt = sqlx::query(
+            "WITH attempt AS ( \
+                INSERT INTO near_intents_consumptions ( \
+                    consumption_key, api_client_id, payment_identifier, \
+                    request_fingerprint, network, origin_transaction, response_bytes, \
+                    credential_expires_at, retain_until \
+                ) \
+                SELECT $1::text, $2::uuid, $3::text, $4::bytea, $5::text, $6::text, \
+                       $7::bytea, to_timestamp($8::bigint), to_timestamp($9::bigint) \
+                WHERE now() <= to_timestamp($8::bigint) \
+                ON CONFLICT DO NOTHING \
+                RETURNING consumption_key \
+             ) \
+             SELECT (SELECT count(*) FROM attempt) AS inserted, \
+                    now() <= to_timestamp($8::bigint) AS within_window",
+        )
+        .bind(claim.consumption_key)
+        .bind(claim.client)
+        .bind(claim.payment_identifier)
+        .bind(claim.fingerprint.as_slice())
+        .bind(claim.network)
+        .bind(claim.transaction)
+        .bind(claim.response)
+        .bind(credential_expiry)
+        .bind(retain_until)
+        .fetch_one(&self.pool)
+        .await?;
+        if nonnegative_count(&attempt, "inserted")? == 1 {
+            return Ok(intents::ClaimOutcome::Claimed);
+        }
+
+        // A concurrent claim may have committed after the engine's lookup.
+        // Use the same identifier precedence as that lookup, even when the
+        // other request redeemed this very instrument.
+        if let Some(identifier) = claim.payment_identifier
+            && let Some(stored) = self.near_intents_receipt(claim.client, identifier).await?
+        {
+            return if stored.fingerprint == *claim.fingerprint {
+                Ok(intents::ClaimOutcome::Replay(stored.response))
+            } else {
+                Ok(intents::ClaimOutcome::IdentifierConflict)
+            };
+        }
+        let redeemed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM near_intents_consumptions WHERE consumption_key = $1)",
+        )
+        .bind(claim.consumption_key)
+        .fetch_one(&self.pool)
+        .await?;
+        if redeemed {
+            return Ok(intents::ClaimOutcome::Duplicate);
+        }
+        let within_window: bool = attempt.try_get("within_window")?;
+        if within_window {
+            // The insert conflicted with a row that is no longer there.
+            // Rows are never removed inside their retention, so this is not
+            // a state to guess a result from.
+            return Err(StoreError::Corrupt(
+                "near-intents claim conflicted with a row that cannot be read".to_owned(),
+            ));
+        }
+        Ok(intents::ClaimOutcome::Expired)
+    }
+
     pub async fn set_client_budget(
         &self,
         client_id: Uuid,
@@ -1895,6 +2102,79 @@ async fn insert_api_key(
 
 fn is_eip155_network(network: &str) -> bool {
     network.starts_with("eip155:")
+}
+
+/// A destination policy row in the form it is stored and looked up in: EVM
+/// values lowercase (the method's canonical encoding), everything else exact.
+struct CanonicalRoute<'a> {
+    origin_network: &'a str,
+    origin_asset: String,
+    destination_network: &'a str,
+    destination_asset: String,
+    recipient: String,
+}
+
+impl<'a> CanonicalRoute<'a> {
+    fn of(route: &intents::DestinationRoute<'a>) -> Self {
+        let canonical = |network: &str, value: &str| {
+            if is_eip155_network(network) {
+                value.to_ascii_lowercase()
+            } else {
+                value.to_owned()
+            }
+        };
+        Self {
+            origin_network: route.origin_network,
+            origin_asset: canonical(route.origin_network, route.origin_asset),
+            destination_network: route.destination_network,
+            destination_asset: canonical(route.destination_network, route.destination_asset),
+            recipient: canonical(route.destination_network, route.recipient),
+        }
+    }
+}
+
+/// The `near-intents` policy and consumption store. Failures are reported as
+/// unavailability only: the caller answers a retryable `503`, and the log
+/// names the operation without any request data.
+impl intents::Ledger for PgStore {
+    async fn destination_allowed(
+        &self,
+        client: Uuid,
+        route: &intents::DestinationRoute<'_>,
+    ) -> Result<bool, intents::LedgerUnavailable> {
+        // /readyz is advisory and may not have run since a change of grants.
+        // Never allocate a deposit address while claims are unavailable.
+        if !self.near_intents_storage_ready().await.unwrap_or(false) {
+            return Err(ledger_unavailable("storage_privileges"));
+        }
+        self.near_intents_destination_allowed(client, route)
+            .await
+            .map_err(|_| ledger_unavailable("destination_policy"))
+    }
+
+    async fn find_receipt(
+        &self,
+        client: Uuid,
+        payment_identifier: &str,
+    ) -> Result<Option<intents::StoredReceipt>, intents::LedgerUnavailable> {
+        self.near_intents_receipt(client, payment_identifier)
+            .await
+            .map_err(|_| ledger_unavailable("receipt_lookup"))
+    }
+
+    async fn claim(
+        &self,
+        claim: &intents::Claim<'_>,
+    ) -> Result<intents::ClaimOutcome, intents::LedgerUnavailable> {
+        self.claim_near_intents(claim)
+            .await
+            .map_err(|_| ledger_unavailable("claim"))
+    }
+}
+
+fn ledger_unavailable(operation: &'static str) -> intents::LedgerUnavailable {
+    tracing::warn!(operation, "near-intents ledger query failed");
+    intents::LedgerUnavailable
 }
 
 #[cfg(test)]

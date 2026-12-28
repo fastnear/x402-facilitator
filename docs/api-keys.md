@@ -53,6 +53,16 @@ rejects cross-tier clients and policy values that do not match the instance.
 No wildcard fields are allowed; self-hosters must never copy payees from the
 public reference deployment.
 
+On a Base mainnet instance that enables the
+[`near-intents` delivery method](near-intents-delivery.md), a client sells
+through it only with an exact destination row: the instance's network and
+canonical asset as the origin, the destination network and its canonical
+Circle USDC, and one exact merchant recipient there. `allow-payee` rows do
+not grant it, and a destination row grants nothing on the ordinary settlement
+path. The admin command accepts only assets this build can route, requires
+both networks to match the client's tier, and stores EVM values in canonical
+lowercase.
+
 ## Lifecycle
 
 The administrative interface must support these operations without returning a
@@ -61,6 +71,7 @@ stored secret:
 ```text
 x402-near-admin client create
 x402-near-admin client allow-payee
+x402-near-admin client allow-near-intents-destination
 x402-near-admin client set-budget
 x402-near-admin client rotate
 x402-near-admin client revoke

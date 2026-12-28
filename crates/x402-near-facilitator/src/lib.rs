@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod chain;
 pub mod config;
 pub mod leadership;
+pub mod near_intents;
 pub mod protocol;
 pub(crate) mod retry;
 pub mod service;

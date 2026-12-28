@@ -37,8 +37,9 @@ formatting.
 The authoritative behavior is, in order:
 
 1. The upstream x402 v2 core specification and the `exact` scheme
-   specifications for NEAR and EVM; for the gated legacy dialect, the
-   upstream v1 transport specification.
+   specifications for NEAR and EVM, including the `transaction-proof` and
+   `near-intents` specifications for the gated delivery method; for the gated
+   legacy dialect, the upstream v1 transport specification.
 2. Interoperability fixtures generated from the pinned official `@x402/*`
    TypeScript packages.
 3. This repository's documented launch policy.
@@ -51,11 +52,13 @@ pass. Record and resolve the incompatibility.
 - `crates/x402-near-facilitator` — Axum HTTP boundary (`service.rs`), strict
   request parsing (`protocol.rs`), legacy-v1 translation (`v1_compat.rs`),
   chain-neutral engine and the `ChainProvider` seam (`chain.rs`), PostgreSQL
-  journal (`store.rs`), auth, config, leadership, telemetry, and the
-  `x402-near-admin` binary.
+  journal (`store.rs`), auth, config, leadership, telemetry, the gated
+  `near-intents` delivery method (`near_intents/`: engine, 1Click client,
+  operation tokens, request structure), and the `x402-near-admin` binary.
 - `crates/x402-chain-near` — the NEAR mechanism (NEP-366, RPC, receipts).
 - `crates/x402-chain-eip155-provider` — the EVM provider (upstream verify +
-  durable submit/confirm/reorg reconciliation).
+  durable submit/confirm/reorg reconciliation) and the read-only transfer
+  evidence for client-submitted payments (`transfer_proof.rs`).
 - `migrations/` — forward-only SQL, applied by the admin binary only.
 - `deploy/` — systemd/nginx/config templates, release install and promote
   scripts, and the demo resource-server deployment (`deploy/demo/`).
@@ -101,13 +104,29 @@ EVM (`eip155:*`):
 - Base only at launch: `eip155:8453` and `eip155:84532`, each bound to its
   canonical Circle USDC contract at config validation — a testnet deploy can
   never point at mainnet USDC or vice versa.
-- ERC-3009 `transferWithAuthorization` only, verified through the pinned
-  upstream `x402-chain-eip155` implementation; the EIP-712 domain comes from
-  the requirements `extra` and must be the token's real domain (Base mainnet
-  USDC is `"USD Coin"`/`"2"`, not the symbol).
+- For facilitator-submitted settlement, ERC-3009 `transferWithAuthorization`
+  only, verified through the pinned upstream `x402-chain-eip155`
+  implementation; the EIP-712 domain comes from the requirements `extra` and
+  must be the token's real domain (Base mainnet USDC is `"USD Coin"`/`"2"`,
+  not the symbol).
 - `required_confirmations ≥ 1` is the reorg-safety policy: a settlement is
   terminal only at depth, and a mined transaction that disappears before
   depth returns to nonterminal — never assume finality from one receipt.
+
+NEAR Intents delivery (`near-intents`, default off):
+
+- The only client-submitted method: `transaction-proof` in `instrument`
+  binding mode with the `upfront` payment flow, on a Base mainnet instance,
+  delivering canonical Circle USDC on `near:mainnet`. It exists only behind
+  the `near_intents` config block, which validation rejects for NEAR chain
+  kinds and non-mainnet instances. Never advertise or serve it while off.
+- x402 v2 only. Both payloads go to `/settle`; `/verify` refuses the method.
+- Permit only exact client/origin/destination/recipient rows. 1Click asset
+  identifiers are pinned in code and never taken from a 1Click response.
+- No facilitator fee (`appFees`), other binding mode, origin, or destination
+  without a separate protocol and security review.
+- Its record, recorded upstream incompatibilities, and enablement gates are
+  in `docs/near-intents-delivery.md`. The method is not deployed.
 
 ## Settlement invariants
 
@@ -153,12 +172,30 @@ EVM:
 - Readiness includes the expected `eth_chainId` and the signer's gas balance
   hard stop.
 
+NEAR Intents delivery:
+
+- The facilitator signs, sponsors, and broadcasts nothing. Its only write is
+  the atomic claim of the consumption key `<network>:<deposit address>`;
+  nothing is recorded before it, and the claim enforces the credential window
+  against the database clock in the same statement.
+- Success requires both the client's own transfer of the configured asset to
+  the deposit address at confirmation depth on both readers, and a 1Click
+  `SUCCESS` for that address whose held quote matches the resource server's
+  destination terms. Never settle on origin finality alone.
+- Indeterminate RPC or 1Click evidence is a retryable 503 that records
+  nothing. Any 1Click answer outside the documented shapes is indeterminate.
+- Never retry a 1Click request automatically, and never return an issued
+  operation token to another request: every quote allocates a live deposit
+  address.
+- An instance that leaves the method off must not read or write its tables.
+
 ## Security and privacy
 
 - Never commit, print, log, trace, snapshot, fixture, or paste a real API
   key, funded private key (ED25519 or secp256k1), credentialed database URL,
-  telemetry key, live signed delegate or ERC-3009 authorization, or funded
-  wallet credential.
+  telemetry key, 1Click partner key, operation-token key or live operation
+  token, live signed delegate or ERC-3009 authorization, or funded wallet
+  credential.
 - The sole key-material exception is the checked-in interoperability fixture
   generator: its deterministic public test keys must be labeled `DO NOT
   FUND`, used only for impossible/expired fixture accounts, and never reused
@@ -198,6 +235,13 @@ showing:
 - recipient;
 - relayer or signer;
 - expected maximum sponsored gas (NEAR or ETH).
+
+A live 1Click quote (`dry: false`) allocates a real deposit address and a
+near-intents drill moves a payer's funds even though the facilitator
+broadcasts nothing. Treat both like a funded broadcast: never request a live
+quote outside a running instance's own `/settle` flow, and require the same
+explicit confirmation, showing the deposit address and the merchant
+recipient, before any drill.
 
 Mainnet confirmation must occur immediately before broadcast and cannot be
 reused for a retry. An indeterminate broadcast is reconciled by its stored

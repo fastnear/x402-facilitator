@@ -17,6 +17,8 @@ The facilitator protects:
 - PostgreSQL journal integrity and sponsorship accounting;
 - API keys, the HMAC pepper, database credentials, and any telemetry
   credential;
+- where the optional `near-intents` method is enabled, the 1Click partner key
+  and the operation-token key;
 - truthful settlement responses and operational telemetry.
 
 The process trusts its checked-in policy logic, environment-specific config,
@@ -178,6 +180,66 @@ assets and threats:
   is rejected at config validation for NEAR chain kinds, and only changes
   parse and response formatting; the API-key boundary is unchanged.
 
+## NEAR Intents delivery delta
+
+The optional `near-intents` method
+([implementation record](near-intents-delivery.md)) is itself a review
+trigger below: a new transfer method, a delivery mode, and an asynchronous
+refund path. This section is the input to that review, not its outcome. The
+method stays off until the record's gates are met.
+
+What changes in the trust model:
+
+- **No facilitator funds or signature.** The payer broadcasts their own
+  transfer. The relayer key, gas budget, and journal are not involved, so a
+  flaw here cannot spend the signer's gas or redirect a facilitator-submitted
+  payment.
+- **A new trusted party: 1Click.** It allocates the deposit address, holds
+  the payer's funds during the swap, decides delivery or refund, and reports
+  the status the facilitator settles on. A dishonest or compromised 1Click
+  could report `SUCCESS` without paying the merchant, or keep a deposit. The
+  facilitator cannot verify delivery on the destination chain; it reports
+  what 1Click states. This is the method's defined trust assumption, and the
+  reason the destination must be reviewed per merchant.
+- **New protected assets:** the 1Click partner key and the operation-token
+  key.
+
+| Threat | Controls | Required evidence |
+| --- | --- | --- |
+| Payer is sent to an attacker's deposit address | Quote only over TLS to the configured HTTPS origin with the service's own partner key; redirects never followed; the quote must echo the exact request sent; the quote signature is verified when its key is configured; the address must be a valid origin-network address | Echo-mismatch, redirect, signature, and malformed-address tests |
+| Merchant terms altered between quote and settlement | Destination terms come from the resource server's own `paymentRequirements` on both rounds; the operation token binds deposit address, amount, resource, and destination; settlement compares the quote 1Click holds for the address with those terms | Token-binding mutation matrix; held-quote mismatch tests |
+| Forged or replayed operation token | HMAC-SHA256 over a JCS-canonical binding with a domain string, constant-time comparison, an expiry inside the MAC, key ids, at most one previous key | Token tests, including expiry and unknown key id |
+| One deposit redeemed for two requests | Single atomic insert of `<network>:<deposit address>`; EVM addresses canonicalized before keying; the window checked on the database clock in the same statement; rows are not pruned automatically | 200-way concurrent claim test; case-variant address test |
+| False success from an unconfirmed or reorged transfer | Both readers must agree on the chain, mined transaction, block and log index. Recheck the transfer after reading the head. A known transaction awaiting its receipt stays pending. | Transfer-proof classification tests |
+| An identified retry executes a paid action twice | A replay returns the original successful receipt. The merchant must deduplicate execution durably by operation, including concurrent retries. | Receipt replay tests and merchant delivery journal |
+| An ambiguous request selects a sponsored path | Reject duplicate JSON members before routing. Refuse delivery selectors on direct payments and unsupported transfer selectors on sponsored Base payments. | Parser tests in both wire dialects |
+| A client funds an instrument the store cannot consume | Readiness and destination admission check privileges to read and insert consumption rows before quoting. | PostgreSQL test with no consumption table |
+| A transfer of another token, to another address, or of too little | The log must come from the configured asset contract, pay the deposit address, and cover the quoted amount; the payer is read from the log, never from the request | Negative log matrix |
+| Settling on origin finality alone | Success also requires 1Click to report `SUCCESS` for the authenticated address and input amount, with consistent exact output and the configured on-chain delivery route. | Status mapping and malformed held-quote tests |
+| Deposit-address allocation abuse | API-key authentication, exact destination policy, and readiness are checked before 1Click is asked; live quotes are limited per API client per minute; requests are never retried automatically | Ordering and limiter tests |
+| Destination redirected by an API client | Exact per-client destination rows (origin, destination network and asset, recipient); no wildcards; the admin command accepts only routable canonical assets | Policy tests; admin negative matrix |
+| 1Click or RPC outage, or an unexpected answer | Typed errors only; indeterminate evidence is a retryable `503`; nothing is recorded before the claim | Outage tests at every step |
+| Credential leakage | The partner key travels only in a sensitive header to the configured origin; operation tokens are bearer credentials and are never logged, stored, or returned in a receipt; logs carry fixed reason labels | Receipt and stored-bytes assertions |
+| Metric cardinality | The method's counter has two labels with fixed values: the round and an x402 reason code or fixed word | Code review of the label set |
+
+Residual risks the review must weigh:
+
+- The merchant's payment depends on 1Click's honesty and solvency. There is
+  no on-chain proof of delivery in the facilitator's answer beyond the
+  destination transaction hash 1Click reports.
+- `KYT_BLOCKED` holds the payer's deposit at 1Click; the facilitator can
+  only report it.
+- A payer who never presents the transfer payload has still paid, and 1Click
+  has still delivered. The merchant is paid without the resource being
+  served. The facilitator has no record of an unpresented quote.
+- A lost `success: true` is recoverable only with a payment identifier.
+- The operation-token key authorizes redemption, not payment: with a stolen
+  key an attacker still needs a real confirmed transfer and a delivered swap
+  for the terms they forge. Rotate it on suspicion, keeping the previous key
+  only as long as outstanding tokens need.
+- 1Click's quote-signing key and asset identifiers are pinned from 1Click's
+  own published sources, not from the x402 specification.
+
 ## Security review triggers
 
 Repeat the threat review before enabling any of:
@@ -201,4 +263,7 @@ Repeat the threat review before enabling any of:
   client, settlement, payer, or telemetry data;
 - transaction replacement or any recovery path that signs new bytes;
 - an additional EVM chain, a non-canonical asset binding, or `accept_v1` on
-  any new instance class.
+  any new instance class;
+- the `near_intents` block on any instance, another origin or destination
+  asset for it, another `transaction-proof` binding mode, or a facilitator
+  fee (`appFees`) on its quotes.

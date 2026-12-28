@@ -8,12 +8,17 @@ dated errata are in
 boundaries in [AGENTS.md](../AGENTS.md) remain authoritative and are not
 changed by anything here.
 
+This document is about the Verifier **transfer** method only. The separate
+`near-intents` asset **delivery** method merged upstream on 2026-12-16 and is
+implemented here, off by default; its record and its own gates are in
+[near-intents-delivery.md](near-intents-delivery.md).
+
 The discriminator is still proposed vocabulary while upstream
 [x402-foundation/x402#2948](https://github.com/x402-foundation/x402/pull/2948)
 is under review. Do not advertise it until the upstream contract is stable and
 the implementation exists.
 
-## Decisions (updated 2026-07-27)
+## Decisions (updated 2026-07-27; decision 3 amended 2026-12-28)
 
 1. **Implementation: one in-tree method, one binary.** `intents-verifier` is
    another transfer method for the existing `exact` NEAR scheme, not another
@@ -31,12 +36,17 @@ the implementation exists.
    an explicit transfer-method variant.
 3. **Upstream spec first.** Implementation follows the merged successor of
    #2948, including the final discriminator, signature envelopes, intent
-   binding, and failure semantics. The complementary
-   [#2102](https://github.com/x402-foundation/x402/pull/2102) design is
-   client-settled, cross-chain prepayment and is oriented toward the
-   `upfront` scheme pending
-   [#2520](https://github.com/x402-foundation/x402/pull/2520); it is not a
-   second `exact` Verifier implementation.
+   binding, and failure semantics. The complementary client-settled,
+   cross-chain design first proposed in
+   [#2102](https://github.com/x402-foundation/x402/pull/2102) did not become
+   a separate `upfront` scheme. It merged on 2026-12-16 as the `near-intents`
+   asset delivery method of `exact`
+   ([#3370](https://github.com/x402-foundation/x402/pull/3370)), over the
+   `transaction-proof` transfer method and the `upfront` payment flow. It is
+   implemented in this repository behind a default-off gate
+   ([record](near-intents-delivery.md)) and is not a second `exact` Verifier
+   implementation: none of the gates below apply to it, and it satisfies none
+   of them.
 4. **`/supported` stays silent until support is real.** Unmerged vocabulary,
    reference vectors, or a standalone experiment are not production
    capabilities.
@@ -122,8 +132,9 @@ The implementation shape for G2–G8 is maintained in
   isolation is configuration of the same binary, not a new implementation.
 - **`exact-agent`.** The least-privilege payment-agent track remains separate
   and testnet-proven only.
-- **`token_diff` or cross-asset settlement.** Those quote-dependent flows
-  belong to the #2102 → `upfront` direction.
+- **`token_diff` or cross-asset settlement in the Verifier method.**
+  Quote-dependent cross-asset delivery is served only by the separate
+  `near-intents` delivery method ([record](near-intents-delivery.md)).
 - **Testnet Verifier support.** No testnet Verifier deployment exists. This is
   a hard deployment constraint, not permission to weaken the mainnet evidence
   gate.

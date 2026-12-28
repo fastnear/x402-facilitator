@@ -6,6 +6,12 @@
 //! codes.  Settlement is spawned into a detached task before the handler waits,
 //! so dropping or timing out the HTTP request never cancels an in-flight
 //! broadcast.
+//!
+//! The client-submitted `transaction-proof` method (served as the
+//! `near-intents` delivery method) is the exception to that last sentence by
+//! construction: the facilitator broadcasts nothing for it, so its `/settle`
+//! runs inline in [`crate::near_intents::engine`] and its only write is one
+//! atomic claim.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,9 +58,10 @@ use crate::chain::{
 };
 use crate::config::{ChainKind, ServiceConfig};
 use crate::leadership::ReadinessState;
+use crate::near_intents::engine::{Caller, NearIntents, OriginReader, Outcome};
 use crate::protocol::{
-    NearAssetTransferMethod, ParsedRequest, SettleResponse, VerifyResponse, decimal_is_at_least,
-    parse_request, request_fingerprint,
+    EvmRoute, NearAssetTransferMethod, ParsedRequest, SettleResponse, VerifyResponse,
+    decimal_is_at_least, parse_request, request_fingerprint,
 };
 use crate::store::{
     ClaimOutcome, EvmAuthorizationMetadata, EvmPreparedJournalEntry, NewSettlement, PgStore,
@@ -87,6 +94,10 @@ pub struct AppState {
     readiness_failures: Arc<ReadinessFailureTracker>,
     catalog: Arc<Catalog>,
     metrics: Metrics,
+    // The optional `near-intents` delivery method. `None` unless the config
+    // carries a `near_intents` block; then `/supported` advertises it and
+    // `/settle` serves its two payloads.
+    near_intents: Option<Arc<NearIntents>>,
 }
 
 #[derive(Default)]
@@ -152,7 +163,18 @@ impl AppState {
             readiness_failures: Arc::new(ReadinessFailureTracker::default()),
             catalog: Arc::new(catalog),
             metrics,
+            near_intents: None,
         }
+    }
+
+    /// Serve the `near-intents` delivery method on this instance. Startup
+    /// calls this only for a configuration that carries a validated
+    /// `near_intents` block; without the call the method is off, refused, and
+    /// not advertised.
+    #[must_use]
+    pub fn with_near_intents(mut self, near_intents: NearIntents) -> Self {
+        self.near_intents = Some(Arc::new(near_intents));
+        self
     }
 
     pub fn readiness(&self) -> &ReadinessState {
@@ -588,6 +610,26 @@ fn llms_text(config: &ServiceConfig) -> String {
             )
         },
     );
+    // Present only on an instance that enables the method, so every other
+    // instance's document is unchanged.
+    let near_intents = config
+        .near_intents
+        .as_ref()
+        .map_or_else(String::new, |block| {
+            let destinations = block
+                .destinations
+                .iter()
+                .map(|destination| destination.network.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "- NEAR Intents delivery: enabled. A payer can pay this instance's asset and the \
+             merchant receives Circle USDC on: {destinations}. It uses the client-submitted \
+             transaction-proof method (instrument binding mode, upfront payment flow) with \
+             assetDeliveryMethod near-intents. Both of its payloads go to POST /settle; \
+             POST /verify is not used for it. The facilitator adds no fee to the quote.\n"
+            )
+        });
     format!(
         r#"# FastNEAR x402 facilitator
 
@@ -603,7 +645,7 @@ Open-source, API-key-gated x402 exact-payment verification and durable settlemen
 - Build version: {version}
 - {legacy}
 - {domain}
-
+{near_intents}
 ## Public routes
 
 - GET /supported - live payment capabilities and signer identity
@@ -657,7 +699,11 @@ async fn health() -> axum::Json<HealthResponse<'static>> {
 async fn ready(State(state): State<AppState>) -> Response {
     let database = state
         .store
-        .operationally_ready(&state.config.network, &state.config.asset)
+        .operationally_ready(
+            &state.config.network,
+            &state.config.asset,
+            state.config.near_intents.is_some(),
+        )
         .await
         .unwrap_or(false);
     state.readiness.set_database(database);
@@ -722,10 +768,22 @@ fn evm_supported(state: &AppState) -> SupportedResponse {
         &state.config.network,
         state.config.accept_v1,
         &state.provider.signer_account_id(),
+        state
+            .near_intents
+            .as_ref()
+            .map(|near_intents| near_intents.supported_extra()),
     )
 }
 
-fn evm_supported_for(network: &str, accept_v1: bool, signer: &str) -> SupportedResponse {
+/// `method_extra` is the canonical v2 kind's `extra`: the capabilities of the
+/// client-submitted methods this origin network serves, when any is enabled.
+/// The legacy v1 alias kind never carries it, because v1 never covered them.
+fn evm_supported_for(
+    network: &str,
+    accept_v1: bool,
+    signer: &str,
+    method_extra: Option<Value>,
+) -> SupportedResponse {
     let mut signers = std::collections::HashMap::new();
     if let Ok(chain_id) = network.parse::<ChainId>() {
         signers.insert(chain_id, vec![signer.to_owned()]);
@@ -734,7 +792,7 @@ fn evm_supported_for(network: &str, accept_v1: bool, signer: &str) -> SupportedR
         x402_version: 2,
         scheme: "exact".to_owned(),
         network: network.to_owned(),
-        extra: None,
+        extra: method_extra,
     }];
     if accept_v1 && let Some(alias) = v1_compat::v1_network_name(network) {
         kinds.push(SupportedPaymentKind {
@@ -803,6 +861,24 @@ async fn verify_inner(state: &AppState, request: Request) -> Response {
     let response = async {
         if let Some(response) = static_verify_failure(state, &parsed) {
             return protocol_json(StatusCode::OK, &response);
+        }
+        if parsed.meta.evm_route == Some(EvmRoute::TransactionProof) {
+            // The client has already paid when a transaction-proof payload
+            // exists, so there is no authorization to check ahead of
+            // settlement: upstream sends both payloads to `/settle` and
+            // forbids resource servers from calling `/verify`.
+            return protocol_json(
+                StatusCode::OK,
+                &VerifyResponse::invalid(
+                    "unsupported_asset_transfer_method",
+                    Some(
+                        "the transaction-proof asset transfer method is settled through \
+                         /settle only; /verify is not used for it"
+                            .to_owned(),
+                    ),
+                    None,
+                ),
+            );
         }
         match state
             .store
@@ -1047,6 +1123,9 @@ async fn settle_inner(state: &AppState, request: Request) -> Response {
         // does not serve.
         if let Some(response) = static_settle_failure(state, &parsed) {
             return protocol_json(StatusCode::OK, &response);
+        }
+        if parsed.meta.evm_route == Some(EvmRoute::TransactionProof) {
+            return settle_transaction_proof(state, client.id, &parsed).await;
         }
         // Chain-neutral pre-verify payment identity for idempotency. NEAR decodes
         // and signature-checks the base64 signed delegate; eip155 computes the
@@ -1707,6 +1786,7 @@ fn static_settle_failure(state: &AppState, request: &ParsedRequest) -> Option<Se
 }
 
 fn static_failure_reason(state: &AppState, request: &ParsedRequest) -> Option<&'static str> {
+    let transaction_proof = request.meta.evm_route == Some(EvmRoute::TransactionProof);
     if request.meta.x402_version != 2 {
         Some("invalid_x402_version")
     } else if request.meta.scheme != "exact" {
@@ -1717,6 +1797,7 @@ fn static_failure_reason(state: &AppState, request: &ParsedRequest) -> Option<&'
         .meta
         .near_asset_transfer_method
         .is_some_and(|method| method != NearAssetTransferMethod::Delegate)
+        || (transaction_proof && state.near_intents.is_none())
     {
         Some("unsupported_asset_transfer_method")
     } else if !configured_asset_matches(
@@ -1725,10 +1806,87 @@ fn static_failure_reason(state: &AppState, request: &ParsedRequest) -> Option<&'
         &request.meta.asset,
     ) {
         Some("invalid_asset")
-    } else if !decimal_is_at_least(&request.meta.amount, &state.config.minimum_amount) {
+    } else if !transaction_proof
+        && !decimal_is_at_least(&request.meta.amount, &state.config.minimum_amount)
+    {
+        // A transaction-proof entry's `amount` is the origin-side amount, and
+        // only indicative until quoted. Its minimum applies to the amount
+        // the merchant receives, which the method's engine checks.
         Some("amount_below_minimum")
     } else {
         None
+    }
+}
+
+/// `/settle` for the client-submitted `transaction-proof` method, which this
+/// facilitator serves as the `near-intents` delivery method only.
+///
+/// The facilitator signs, sponsors and broadcasts nothing here, so none of
+/// the journal machinery applies: there is no reservation, no relayer lock,
+/// and no nonterminal row to reconcile. The engine reads the client's own
+/// transfer and the delivery status, and its single write is the atomic claim
+/// that ends a successful settlement. Dropping this future at any point
+/// leaves either nothing or a complete claim.
+async fn settle_transaction_proof(
+    state: &AppState,
+    client_id: Uuid,
+    parsed: &ParsedRequest,
+) -> Response {
+    settle_transaction_proof_reading(state, state.provider.as_ref(), client_id, parsed).await
+}
+
+/// [`settle_transaction_proof`] over an explicit origin reader. Production
+/// always passes the instance's chain provider.
+async fn settle_transaction_proof_reading<R: OriginReader>(
+    state: &AppState,
+    reader: &R,
+    client_id: Uuid,
+    parsed: &ParsedRequest,
+) -> Response {
+    let Some(near_intents) = &state.near_intents else {
+        // Unreachable after the static check; answered the same way.
+        return protocol_json(
+            StatusCode::OK,
+            &SettleResponse::failure(
+                "unsupported_asset_transfer_method",
+                None,
+                None,
+                String::new(),
+                state.config.network.clone(),
+            ),
+        );
+    };
+    let caller = Caller {
+        client: client_id,
+        payment_identifier: parsed.meta.payment_identifier.as_deref(),
+        now: Utc::now(),
+        accepting: state.readiness.can_settle(),
+    };
+    let settlement = near_intents
+        .settle(&state.store, reader, &caller, &parsed.value)
+        .await;
+    state
+        .metrics
+        .record_near_intents(settlement.round, settlement.result);
+    match settlement.outcome {
+        Outcome::Protocol(response) => protocol_json(StatusCode::OK, &response),
+        Outcome::Replay(bytes) => {
+            state.metrics.record_idempotency_replay();
+            raw_json(StatusCode::OK, bytes)
+        }
+        Outcome::IdentifierConflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "payment_identifier_conflict",
+            "payment identifier was already used for another request",
+        )
+        .into_response(),
+        Outcome::RateLimited => {
+            ApiError::rate_limited("rate_limit_exceeded", "quote rate limit exceeded")
+                .into_response()
+        }
+        Outcome::Unavailable { code, message } => {
+            ApiError::unavailable(code, message).into_response()
+        }
     }
 }
 
@@ -3436,11 +3594,41 @@ mod tests {
             "eip155:8453",
             true,
             "0x1111111111111111111111111111111111111111",
+            None,
         );
         assert_eq!(supported.extensions, vec!["payment-identifier"]);
         assert_eq!(supported.kinds.len(), 2);
         assert_eq!(supported.kinds[0].network, "eip155:8453");
         assert_eq!(supported.kinds[1].network, "base");
+        // Nothing is advertised for a method that is not enabled.
+        assert!(supported.kinds.iter().all(|kind| kind.extra.is_none()));
+    }
+
+    #[test]
+    fn evm_support_advertises_enabled_client_submitted_methods_on_the_v2_kind_only() {
+        let extra = json!({
+            "transaction-proof": { "bindingModes": ["instrument"] },
+            "near-intents": {
+                "slippageTolerance": { "min": 10, "max": 300, "default": 100 },
+            },
+        });
+        let supported = evm_supported_for(
+            "eip155:8453",
+            true,
+            "0x1111111111111111111111111111111111111111",
+            Some(extra.clone()),
+        );
+        assert_eq!(supported.kinds.len(), 2);
+        assert_eq!(supported.kinds[0].x402_version, 2);
+        assert_eq!(supported.kinds[0].extra, Some(extra.clone()));
+        // The legacy dialect never covered these methods.
+        assert_eq!(supported.kinds[1].x402_version, 1);
+        assert_eq!(supported.kinds[1].extra, None);
+        let Ok(body) = serde_json::to_value(&supported) else {
+            std::process::abort();
+        };
+        assert_eq!(body["kinds"][0]["extra"], extra);
+        assert!(body["kinds"][1].get("extra").is_none_or(Value::is_null));
     }
 
     #[test]
@@ -3478,6 +3666,7 @@ mod tests {
                 gas_limit: 100,
                 max_fee_per_gas_wei: "10".to_owned(),
             }),
+            near_intents: None,
         };
         assert!(evm_reservation_covers_liability(&config, 100));
         assert!(!evm_reservation_covers_liability(&config, 101));

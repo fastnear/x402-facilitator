@@ -13,17 +13,82 @@ Patch releases remain backward compatible within the current minor line.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### Upgrade notes
+
+- Apply migration `0004` on **every** instance before promoting this release,
+  whether or not the instance will enable `near-intents`: startup requires
+  every embedded migration. It is additive (two new tables, no change to an
+  existing one). Use `deploy/rollout.sh v0.8.0 --install-only`, apply the
+  migration with the new admin binary, review default privileges, then run
+  the full rollout. The previous release runs against the migrated schema,
+  so a binary rollback needs no schema change. An instance that leaves the
+  method off never reads the new tables and needs no privilege on them. See the
+  [runbook](docs/runbook.md#release-installation-and-upgrade).
+- The service crate adds `ServiceConfig.near_intents`, optional settlement
+  response fields and a method-enabled argument to both store readiness
+  checks. Set the new configuration field to `None` and pass `false` for
+  ordinary service instances. The provider API adds read-only transfer
+  observation.
+
 ### Added
+
+- The `near-intents` asset delivery method of x402 `exact`, as merged
+  upstream on 2026-12-16
+  ([#3370](https://github.com/x402-foundation/x402/pull/3370), over the
+  `transaction-proof` transfer method of
+  [#4545](https://github.com/x402-foundation/x402/pull/4545)). A payer sends
+  their own USDC transfer on Base mainnet to a single-use deposit address and
+  the merchant receives Circle USDC on NEAR mainnet through NEAR Intents. The
+  facilitator quotes, reads the transfer at confirmation depth and the
+  delivery status, and claims each deposit address once; it signs, sponsors,
+  and broadcasts nothing. **Off by default**: it needs a `near_intents`
+  configuration block, a 1Click partner key, an operation-token key, and an
+  exact per-client destination row. The upstream incompatibilities and
+  the gates before enabling it are
+  in [docs/near-intents-delivery.md](docs/near-intents-delivery.md).
+- `POST /settle` serves the method's quote and transfer payloads on an
+  instance that enables it. New protocol reasons include
+  `requirements_unresolved`, `settlement_pending` with a delivery status,
+  `invalid_exact_near_intents_*`, and `invalid_exact_transaction_proof_*`;
+  new retryable `503` code `near_intents_unavailable`; quotes are limited per
+  API client with `429`. `/supported` adds an `extra` capability object to
+  the v2 kind, and `/llms.txt` one line, only on such an instance.
+- `x402-near-admin client allow-near-intents-destination` and
+  `x402-near-admin key generate-near-intents-token-key`.
+- Counter `x402_near_intents_settlements_total` with bounded `round` and
+  `result` labels.
+- `deploy/config/base-near-intents.json.example` and
+  `deploy/systemd/x402-near-intents-credentials.conf.example`.
 
 - `deploy/rollout.sh` runs the reference deployment's gated rollout. It covers
   admission, preflight with a verified backup checkpoint, the immutable
   install, facilitator promotions (testnet first, with a canary `/verify`),
   merchants with their live regression, and demos that must reproduce their
   pre-upgrade unpaid 402, then final validation. It stops at the first failed
-  gate. `--check-only` runs admission and preflight read-only.
+  gate. `--check-only` runs admission and preflight read-only. The full
+  rollout verifies migration checksums before changing any pointer and
+  requires a newly completed scheduled canary.
 
 ### Changed
 
+- Both wire dialects reject duplicate JSON members and conflicting versions
+  with HTTP 400. Sponsored payments must omit delivery selectors. Direct
+  Base payments may omit the transfer selector or specify `eip3009`.
+- Base RPC evidence rejects noncanonical hexadecimal quantities. For
+  transaction proofs, both readers must agree on the mined transfer's
+  identity. A transaction known before its receipt stays pending.
+- A request whose `paymentRequirements.extra.assetTransferMethod` is
+  `transaction-proof` on an eip155 network is now parsed as that method. An
+  instance without the `near_intents` block answers it with the protocol
+  reason `unsupported_asset_transfer_method` on `/verify` and `/settle`;
+  before, it failed strict parsing as a malformed ERC-3009 payload (`400`).
+  `/verify` gives the same answer on an instance that enables the method.
+- `SettleResponse` may carry `amount` and `extra`. They appear only in
+  near-intents answers; every existing response is byte-for-byte unchanged.
+- The service crate depends on `reqwest` directly, for the 1Click client. It
+  is the version and TLS stack the EVM RPC transport already used.
 - The release builds the container image alongside the native binaries; the
   image still waits for the CI evidence and advisory checks, and publication
   still requires every job.
@@ -593,7 +658,8 @@ store, leadership, HTTP) at every step.
 Initial hardened NEAR-only release lineage (durable journal, dual-RPC
 reconciliation, leadership failover, sponsorship budgets). See git history.
 
-[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/fastnear/x402-facilitator/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/fastnear/x402-facilitator/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/fastnear/x402-facilitator/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/fastnear/x402-facilitator/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/fastnear/x402-facilitator/compare/v0.7.0...v0.7.1

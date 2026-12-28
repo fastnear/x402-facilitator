@@ -364,3 +364,27 @@ the frozen 2026-07-24 record above. The living source of truth remains
    closed provider enum, and the same facilitator binary and durable engine.
    Operators may isolate the mainnet-only method in a separately configured
    process or hostname, but there will be no copied sibling implementation.
+
+## Addendum (2026-12-28): the `near-intents` delivery method merged upstream
+
+Appended without rewriting the frozen record or the 2026-07-27 errata above.
+
+1. **What merged.** On 2026-12-16 upstream merged the client-submitted
+   `transaction-proof` asset transfer method
+   ([#4545](https://github.com/x402-foundation/x402/pull/4545)) and the
+   `near-intents` asset delivery method
+   ([#3370](https://github.com/x402-foundation/x402/pull/3370)), on the
+   transfer-method families of
+   [#3145](https://github.com/x402-foundation/x402/pull/3145). This is the
+   1Click system that erratum 1 distinguishes from the Verifier, and the
+   direction the record above attributes to #2102. It landed inside `exact`
+   with the `upfront` payment flow, not as a separate scheme.
+2. **What this repository did.** It implements that method on the Base
+   mainnet origin behind a default-off configuration gate. The record,
+   recorded incompatibilities, and enablement gates are in
+   [near-intents-delivery.md](near-intents-delivery.md).
+3. **What did not change.** The Verifier transfer method
+   ([#2948](https://github.com/x402-foundation/x402/pull/2948)) is still
+   open upstream and still unimplemented here. Its gates in
+   [near-intents-adoption-gates.md](near-intents-adoption-gates.md) are
+   unchanged.

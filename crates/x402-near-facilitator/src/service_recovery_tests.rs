@@ -520,6 +520,7 @@ fn service_config() -> TestResult<ServiceConfig> {
         payment_identifier: PaymentIdentifierConfig::default(),
         accept_v1: false,
         eip155: None,
+        near_intents: None,
     })
 }
 

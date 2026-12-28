@@ -14,6 +14,10 @@
 //! - [`settle`] keeps signature-shape selection aligned with upstream
 //!   verification. Counterfactual EIP-6492 signatures are definitively rejected
 //!   until atomic wallet deployment is implemented.
+//! - [`transfer_proof`] identifies a client-submitted ERC-20 transfer for the
+//!   `transaction-proof` asset transfer method: strict receipt and `Transfer`
+//!   log parsing, dual-reader agreement, and the same confirmation depth. The
+//!   facilitator signs and pays nothing on that path.
 //!
 //! A production service remains responsible for policy, authentication,
 //! sponsorship budgets, persistence, and operator readiness. This crate keeps
@@ -24,6 +28,7 @@
 pub mod prepare;
 pub mod provider;
 pub mod settle;
+pub mod transfer_proof;
 
 // Upstream building blocks are re-exported for consumers that need to assemble
 // adjacent verification behavior.

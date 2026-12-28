@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use x402_facilitator_local::util::SigDown;
 use x402_near_facilitator::auth::ApiKeyAuthenticator;
-use x402_near_facilitator::bootstrap::build_chain_provider;
+use x402_near_facilitator::bootstrap::{build_chain_provider, build_near_intents};
 use x402_near_facilitator::catalog::Catalog;
 use x402_near_facilitator::config::{OtelConfig, SecretFiles, ServiceConfig};
 use x402_near_facilitator::leadership::{LeadershipHandle, ReadinessState};
@@ -75,6 +75,10 @@ async fn main() -> Result<()> {
     let (facilitator, provider) = build_chain_provider(&config, secrets.relayer_key.as_str())
         .await
         .context("construct settlement provider")?;
+    // The optional near-intents delivery method. A configured method with a
+    // missing or malformed credential stops startup here, before any listener.
+    let near_intents =
+        build_near_intents(&config, &secrets).context("construct NEAR Intents delivery")?;
 
     // Register the relayer/signer identity for policy checks. The neutral
     // accessors yield the NEAR account id + ed25519 key, or the EVM signer address
@@ -99,6 +103,13 @@ async fn main() -> Result<()> {
         catalog,
         telemetry.metrics(),
     );
+    let state = match near_intents {
+        Some(near_intents) => {
+            tracing::info!(event = "near_intents_enabled");
+            state.with_near_intents(near_intents)
+        }
+        None => state,
+    };
     state.refresh_chain_readiness().await;
     let leadership = LeadershipHandle::spawn(
         secrets.database_direct_url,

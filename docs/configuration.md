@@ -30,6 +30,9 @@ is configured for the native deployment, or a secret value is supplied inline.
 | `PRIMARY_RPC_URL_FILE` | `primary-rpc-url` | Optional complete HTTPS RPC URL when the provider embeds a credential in its path or query |
 | `BACKUP_RPC_URL_FILE` | `backup-rpc-url` | Optional complete HTTPS backup RPC URL when it embeds a credential |
 | `OTEL_EXPORTER_OTLP_HEADERS_FILE` | `otel-headers` | Optional OTLP authorization header; omit when telemetry export is disabled |
+| `NEAR_INTENTS_API_KEY_FILE` | `near-intents-api-key` | 1Click partner key; required only when the `near_intents` block is present |
+| `NEAR_INTENTS_TOKEN_KEY_FILE` | `near-intents-token-key` | Operation-token HMAC key, `<keyId>:<64 hex>`; required only when the block is present |
+| `NEAR_INTENTS_PREVIOUS_TOKEN_KEY_FILE` | `near-intents-previous-token-key` | Optional previous operation-token key, kept during a rotation |
 
 Files must contain only the value, end with a newline, be owned by root, and be
 mode 0600 before systemd imports them. The service should trim one terminal
@@ -174,6 +177,57 @@ configuration examples, not public deployment status:
 | Hard stop | 0.01 ETH | 0.002 ETH |
 | Legacy v1 gate | off | on in the example; opt-in only |
 
+## NEAR Intents delivery
+
+A Base mainnet instance may add a `near_intents` block to serve the
+`near-intents` asset delivery method
+([implementation record](near-intents-delivery.md)). The block is absent by
+default, and an instance without it refuses the method and advertises nothing
+about it. `deploy/config/base-near-intents.json.example` is
+`base.json.example` plus the block; it is an alternative configuration for
+the same instance, not another instance.
+
+Validation rejects the block unless `chain_kind` is `eip155` and
+`environment` is `mainnet`: upstream binds the transfer method to EVM origins
+only, and 1Click has no testnet.
+
+| Field | Default | Meaning and validation |
+| --- | --- | --- |
+| `api_base_url` | required | HTTPS origin of the 1Click API: no path, query, fragment, or credentials |
+| `quote_signing_public_key` | absent | `ed25519:<base58>` key 1Click signs quotes with. When set, a quote whose signature does not verify is never served |
+| `destinations` | required | Non-empty list of exact `{network, asset}` rows: the canonical Circle USDC of another mainnet network this build maps to a 1Click asset. Today that is `near:mainnet` only. No wildcards, no duplicates |
+| `slippage_tolerance_bps` | required | `{min, max, default}` in basis points with `min <= default <= max <= 10000`. Advertised on `/supported`; a client's `slippageTolerance` is clamped into the range |
+| `min_deposit_window_seconds` | `60` | Least `maxTimeoutSeconds` a resource server may ask; at least 60 |
+| `max_deposit_window_seconds` | `3600` | Greatest `maxTimeoutSeconds`; at most 86400 |
+| `token_grace_seconds` | `86400` | How long an operation token stays redeemable after the refund deadline; 86400 to 2592000 |
+| `quotes_per_minute` | `10` | Live quotes one API client may mint per minute; positive. Each quote allocates a deposit address |
+| `request_timeout_seconds` | `10` | Timeout of one 1Click request; 1 to 30, and twice the value must be below `request_limits.settle_timeout_seconds` |
+| `referral` | absent | Optional 1Click referral tag of up to 57 lowercase letters or digits with single `-`, `_` or `.` separators |
+
+The method uses the instance's existing values where they apply: `network`
+and `asset` are the origin, `eip155.required_confirmations` is the depth the
+client's transfer must reach, both RPC readers must agree on it, and
+`minimum_amount` is the least amount the merchant may be delivered
+(`destination.amount`).
+
+Two credentials are required with the block, each a root-owned mode-0600 file
+imported through the instance-local drop-in based on
+`deploy/systemd/x402-near-intents-credentials.conf.example`:
+
+- the 1Click partner key, issued for this service alone;
+- the operation-token key. Generate it on the host with
+  `x402-near-admin key generate-near-intents-token-key --output <path>
+  --key-id <id>`, which writes a create-new mode-0600 file and prints only the
+  public key id. A key id is 1 to 32 characters of `[A-Za-z0-9_-]` and must
+  differ from the key it replaces.
+
+A configuration with the block and without either credential does not start.
+Credential files without the block leave the method off and log a warning.
+No `appFees` are configured or sent: the facilitator adds no fee to a quote.
+
+Each API client also needs an exact destination row before it can sell
+through the method; see [API-key administration](api-keys.md#required-policy).
+
 ## Database roles
 
 Create an independent database for every network in a private or loopback-only
@@ -205,7 +259,9 @@ The effective configuration check must confirm:
 - configured asset, relayer, and minimum amount match the environment;
 - the relayer key belongs to the configured account and is FullAccess;
 - at least one API client is active;
-- recipient policies exist for every enabled API client;
+- recipient policies exist for every enabled API client (on an instance with
+  the `near_intents` block, an exact near-intents destination row for the
+  instance's network and asset also counts);
 - the relayer is not quarantined and its balance is above the hard stop;
 - nonterminal settlement reconciliation has completed.
 

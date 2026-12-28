@@ -39,6 +39,9 @@ opentelemetry = { version = "0.33", features = ["metrics", "trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33", features = ["metrics", "trace"] }
 rand.workspace = true
+# The NEAR Intents 1Click client. Same major line, TLS backend, and feature set
+# alloy and the OTLP exporter already build, so this adds no new packages.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -53,8 +56,8 @@ tracing-opentelemetry = "0.34"
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
-x402-chain-eip155-provider = { version = "=0.7.3", path = "../x402-chain-eip155-provider" }
-x402-chain-near = { version = "=0.7.3", path = "../x402-chain-near" }
+x402-chain-eip155-provider = { version = "=0.8.0", path = "../x402-chain-eip155-provider" }
+x402-chain-near = { version = "=0.8.0", path = "../x402-chain-near" }
 x402-facilitator-local.workspace = true
 x402-types.workspace = true
 zeroize.workspace = true
