@@ -82,15 +82,19 @@ failed gate and prints the previous targets for rollback. In order it runs:
   and installers and example applications identical to the signed tag;
 - preflight: zero nonterminal settlements, and a backup checkpoint whose dumps
   decode and reach S3;
-- the immutable install;
+- the immutable install and a check of every required migration checksum
+  against the signed tag on all three databases before any promotion;
 - testnet, Base, then mainnet facilitator promotions, each with readiness, the
   public verifier, and readiness samples, plus a testnet canary `/verify`;
 - merchant promotion with the live regression;
 - one-at-a-time demo restarts that must reproduce their pre-upgrade unpaid 402;
 - final validation, including the next scheduled canary.
 
-`--check-only` runs admission and preflight read-only. The script contains no
-migration step; follow the manual procedure above for a release that adds one.
+`--check-only` runs admission and preflight read-only. For a schema upgrade,
+run `--install-only` first. This stops after backup and installation, with
+all pointers and processes unchanged. Apply each reviewed migration with the
+new release's admin binary and the matching migration credential. Verify
+grants, then run the normal rollout. Neither mode runs SQL migrations.
 
 Never describe a promotion or canary as complete without a dated record under
 `docs/evidence/`.
@@ -130,7 +134,9 @@ role to hold `SELECT` on `near_intents_destinations` and `SELECT, INSERT` on
 grants table by table. The observer role gets neither table: they hold
 recipient accounts, payment identifiers, and stored receipts. The previous
 release ignores both tables, so rolling the binary back needs no schema
-change.
+change. Check default privileges after migration. Revoke any inherited
+read or write grants on the two new tables from service and observer roles
+while the method is off. Enabling it requires only the grants listed above.
 
 ## Startup and readiness
 
@@ -214,9 +220,10 @@ Operating notes:
 - **Rate limits.** Every `settlement_pending` retry is a `/settle` call and
   counts against the client's settle rate. Size `settle_per_minute` and the
   client's settle rate for two calls per payment plus pending retries.
-- **Readiness.** The method does not add a readiness check. 1Click being
-  unreachable is answered per request with a retryable 503 and does not take
-  the instance out of service for ordinary settlement.
+- **Readiness.** The database gate checks the method's table privileges when
+  enabled. Destination admission repeats this check before allocating an
+  address. A 1Click outage returns a retryable 503 on the affected call and
+  leaves ordinary settlement available.
 
 ## Review an inbound integration
 
